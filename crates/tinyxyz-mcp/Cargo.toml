@@ -1,0 +1,17 @@
+[package]
+name = "tinyxyz-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unofficial lock-free Rust MCP server for the Tiny exchange API (tiny.xyz)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tinyxyz = { path = "../tinyxyz" }
+tokio.workspace = true
+
+[lints]
+workspace = true

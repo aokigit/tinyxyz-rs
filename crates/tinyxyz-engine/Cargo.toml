@@ -1,0 +1,28 @@
+[package]
+name = "tinyxyz-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lock-free strategy runtime, disconnect-proof feeds, execution venues, and replay engine for Tiny"
+
+[dependencies]
+tinyxyz = { path = "../tinyxyz" }
+arc-swap.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[lints.clippy]
+unwrap_used = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+clone_on_ref_ptr = "warn"
+mutex_atomic = "warn"
+mutex_integer = "warn"

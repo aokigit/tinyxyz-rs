@@ -1,0 +1,30 @@
+[package]
+name = "tinyxyz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unofficial lock-free Rust SDK for the Tiny prediction-market exchange (tiny.xyz)"
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
+alloy-sol-types.workspace = true
+arc-swap.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+urlencoding.workspace = true
+
+[lints]
+workspace = true

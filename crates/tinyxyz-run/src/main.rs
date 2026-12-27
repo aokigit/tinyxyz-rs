@@ -1,0 +1,741 @@
+//! Zero-code multi-asset CLI runner, replayer, parameter sweeper, and journal analyzer
+//! powered by `tinyxyz-engine`.
+//!
+//! Zero `Mutex`, zero `unsafe`.
+
+#![forbid(unsafe_code)]
+#![deny(dead_code, unused_imports, unused_variables, unused_mut)]
+
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use tinyxyz::units::{cents_to_ppm, dollars_to_micro, micro_to_dollars, ppm_to_cents};
+use tinyxyz_engine::catalog::MarketFilter;
+use tinyxyz_engine::engine::{Engine, EngineConfig};
+use tinyxyz_engine::env_config::EnvConfig;
+use tinyxyz_engine::feeds::{CompositeSpotFeed, MarketSignalFeed, probe_pyth_entitlement};
+use tinyxyz_engine::journal::summarize_jsonl_file;
+use tinyxyz_engine::live::TinyLiveVenue;
+use tinyxyz_engine::paper::PaperVenue;
+use tinyxyz_engine::presets::{Favorite15m, Favorite15mConfig, Underdog2m, Underdog2mConfig};
+use tinyxyz_engine::recorder::load_recorded_ticks;
+use tinyxyz_engine::replay::{run_replay, sweep_favorite_15m};
+use tinyxyz_engine::risk::RiskConfig;
+use tinyxyz_engine::strategy::Strategy;
+use tinyxyz_engine::types::AssetId;
+use tinyxyz_engine::venue::ExecutionVenue;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Init,
+    Doctor,
+    Paper,
+    Live,
+    Replay,
+    Sweep,
+    Stats,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    preset: Option<String>,
+    assets: Option<Vec<String>>,
+    stake_usd: Option<String>,
+    min_price_cents: Option<String>,
+    max_price_cents: Option<String>,
+    stop_bid_cents: Option<String>,
+    edge_gate: Option<bool>,
+    max_daily_loss_usd: Option<f64>,
+    max_open: Option<usize>,
+    heartbeat_ms: Option<u32>,
+    initial_cash: Option<f64>,
+    journal: Option<String>,
+    record: Option<String>,
+}
+
+const STARTER_TOML: &str = r#"# tinyxyz-run declarative strategy configuration
+# Run with: tinyxyz-run paper --config tiny.toml
+# Or live:  tinyxyz-run live  --config tiny.toml
+
+preset = "favorite-15m"
+assets = ["btc", "eth"]
+
+stake_usd = "2.00"
+min_price_cents = "58.0"
+max_price_cents = "70.0"
+stop_bid_cents = "42.0"
+edge_gate = false
+
+max_daily_loss_usd = 4.00
+max_open = 2
+initial_cash = 20.00
+
+journal = "logs/session.jsonl"
+record = "logs/ticks.jsonl"
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preset {
+    Favorite15m,
+    Underdog2m,
+}
+
+struct Cli {
+    cmd: Command,
+    preset: Preset,
+    assets: Vec<AssetId>,
+    stake_micro: u64,
+    min_price_ppm: u32,
+    max_price_ppm: u32,
+    stop_bid_ppm: u32,
+    no_edge_gate: bool,
+    max_daily_loss_usd: f64,
+    max_open_positions: usize,
+    heartbeat_ms: Option<u32>,
+    initial_cash_usd: f64,
+    duration_secs: Option<u64>,
+    journal_path: Option<PathBuf>,
+    record_path: Option<PathBuf>,
+    input_path: Option<PathBuf>,
+    max_grid: Vec<u32>,
+    stop_grid: Vec<u32>,
+}
+
+fn print_help() {
+    println!(
+        "tinyxyz-run — Out-of-the-box lock-free Tiny execution CLI\n\
+         \nSUBCOMMANDS:\n\
+         \x20 init    Generate a commented starter `tiny.toml` config file\n\
+         \x20 doctor  Preflight check: .env, Tiny connectivity/RTT, balance, and Pyth entitlements\n\
+         \x20 paper   Run live market feeds with PaperVenue (no real orders)\n\
+         \x20 live    Run live trading with TinyLiveVenue (requires TINY_* env vars)\n\
+         \x20 replay  Deterministically replay recorded JSONL ticks\n\
+         \x20 sweep   Sweep max-price x stop-bid grid over recorded JSONL ticks\n\
+         \x20 stats   Print win-rate, avg entry, PnL & max drawdown from a JSONL journal\n\
+         \nFLAGS:\n\
+         \x20 --config <tiny.toml>                 Load defaults from a TOML config (CLI flags override)\n\
+         \x20 --preset <favorite-15m|underdog-2m>  Strategy preset (default: favorite-15m)\n\
+         \x20 --assets <csv>                       Assets to trade (default: btc; e.g. btc,eth)\n\
+         \x20 --stake-usd <usd>                    Stake per entry (default: 2.00)\n\
+         \x20 --min-price-cents <c>                Min entry ask (default: 58.0)\n\
+         \x20 --max-price-cents <c>                Max entry ask (default: 70.0)\n\
+         \x20 --stop-bid-cents <c>                 Active stop-loss bid floor (default: 42.0)\n\
+         \x20 --edge-gate                          Enable Black-Scholes edge gate\n\
+         \x20 --max-daily-loss-usd <usd>           Wallet-wide daily drawdown halt (default: 4.00)\n\
+         \x20 --max-open <n>                       Max concurrent open positions (default: 2)\n\
+         \x20 --heartbeat-ms <ms>                  Server-side dead-man's switch window (ms)\n\
+         \x20 --initial-cash <usd>                 Paper/replay starting balance (default: 20.00)\n\
+         \x20 --duration-secs <secs>               Optional session duration\n\
+         \x20 --journal <path.jsonl>               Append-only JSONL execution journal\n\
+         \x20 --record <ticks.jsonl>               Record live ticks for offline replay/sweep\n\
+         \x20 --input <ticks.jsonl>                Input file for replay/sweep\n\
+         \x20 --max-grid <csv>                     Sweep max-price cents grid (default: 66,70,74,80)\n\
+         \x20 --stop-grid <csv>                    Sweep stop-bid cents grid (default: 38,42,46)"
+    );
+}
+
+impl Cli {
+    fn parse() -> Result<Self, String> {
+        let args: Vec<String> = env::args().skip(1).collect();
+        if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+            print_help();
+            std::process::exit(0);
+        }
+        let cmd = match args[0].as_str() {
+            "init" => Command::Init,
+            "doctor" => Command::Doctor,
+            "paper" => Command::Paper,
+            "live" => Command::Live,
+            "replay" => Command::Replay,
+            "sweep" => Command::Sweep,
+            "stats" => Command::Stats,
+            other => return Err(format!("unknown subcommand: {other} (run --help)")),
+        };
+        let mut cli = Self {
+            cmd,
+            preset: Preset::Favorite15m,
+            assets: vec![AssetId::Btc],
+            stake_micro: 2_000_000,
+            min_price_ppm: 580_000,
+            max_price_ppm: 700_000,
+            stop_bid_ppm: 420_000,
+            no_edge_gate: true,
+            max_daily_loss_usd: 4.0,
+            max_open_positions: 2,
+            heartbeat_ms: None,
+            initial_cash_usd: 20.0,
+            duration_secs: None,
+            journal_path: None,
+            record_path: None,
+            input_path: None,
+            max_grid: vec![66, 70, 74, 80],
+            stop_grid: vec![38, 42, 46],
+        };
+
+        // Pre-scan for `--config <path>` so TOML values act as base defaults overridden by CLI flags.
+        let mut scan = 1;
+        while scan < args.len() {
+            if args[scan] == "--config" {
+                let p = args.get(scan + 1).ok_or("--config requires a path")?;
+                let raw = fs::read_to_string(p).map_err(|e| format!("read {p}: {e}"))?;
+                let fc: FileConfig = toml::from_str(&raw).map_err(|e| format!("parse {p}: {e}"))?;
+                cli.apply_file_config(fc)?;
+                break;
+            }
+            scan += 1;
+        }
+
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-h" | "--help" => {
+                    print_help();
+                    std::process::exit(0);
+                }
+                "--config" => {
+                    i += 1; // already loaded in pre-scan
+                }
+                "--preset" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--preset requires a value")?;
+                    cli.preset = match v.as_str() {
+                        "favorite-15m" => Preset::Favorite15m,
+                        "underdog-2m" => Preset::Underdog2m,
+                        other => return Err(format!("unknown preset: {other}")),
+                    };
+                }
+                "--assets" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--assets requires csv (e.g. btc,eth)")?;
+                    let parsed: Vec<AssetId> = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(AssetId::from_tag)
+                        .collect();
+                    if parsed.is_empty() {
+                        return Err("--assets cannot be empty".to_string());
+                    }
+                    cli.assets = parsed;
+                }
+                "--stake-usd" => {
+                    i += 1;
+                    cli.stake_micro = dollars_to_micro(args.get(i).ok_or("--stake-usd value")?)?;
+                }
+                "--min-price-cents" => {
+                    i += 1;
+                    cli.min_price_ppm =
+                        cents_to_ppm(args.get(i).ok_or("--min-price-cents value")?)?;
+                }
+                "--max-price-cents" => {
+                    i += 1;
+                    cli.max_price_ppm =
+                        cents_to_ppm(args.get(i).ok_or("--max-price-cents value")?)?;
+                }
+                "--stop-bid-cents" => {
+                    i += 1;
+                    cli.stop_bid_ppm = cents_to_ppm(args.get(i).ok_or("--stop-bid-cents value")?)?;
+                }
+                "--edge-gate" => cli.no_edge_gate = false,
+                "--no-edge-gate" => cli.no_edge_gate = true,
+                "--max-daily-loss-usd" => {
+                    i += 1;
+                    cli.max_daily_loss_usd = args
+                        .get(i)
+                        .ok_or("--max-daily-loss-usd value")?
+                        .parse()
+                        .map_err(|_| "bad --max-daily-loss-usd")?;
+                }
+                "--max-open" => {
+                    i += 1;
+                    cli.max_open_positions = args
+                        .get(i)
+                        .ok_or("--max-open value")?
+                        .parse()
+                        .map_err(|_| "bad --max-open")?;
+                }
+                "--heartbeat-ms" => {
+                    i += 1;
+                    cli.heartbeat_ms = Some(
+                        args.get(i)
+                            .ok_or("--heartbeat-ms value")?
+                            .parse()
+                            .map_err(|_| "bad --heartbeat-ms")?,
+                    );
+                }
+                "--initial-cash" => {
+                    i += 1;
+                    cli.initial_cash_usd = args
+                        .get(i)
+                        .ok_or("--initial-cash value")?
+                        .parse()
+                        .map_err(|_| "bad --initial-cash")?;
+                }
+                "--duration-secs" => {
+                    i += 1;
+                    cli.duration_secs = Some(
+                        args.get(i)
+                            .ok_or("--duration-secs value")?
+                            .parse()
+                            .map_err(|_| "bad --duration-secs")?,
+                    );
+                }
+                "--journal" => {
+                    i += 1;
+                    cli.journal_path = Some(PathBuf::from(args.get(i).ok_or("--journal path")?));
+                }
+                "--record" => {
+                    i += 1;
+                    cli.record_path = Some(PathBuf::from(args.get(i).ok_or("--record path")?));
+                }
+                "--input" => {
+                    i += 1;
+                    cli.input_path = Some(PathBuf::from(args.get(i).ok_or("--input path")?));
+                }
+                "--max-grid" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--max-grid csv")?;
+                    let parsed: Result<Vec<u32>, _> =
+                        v.split(',').map(|s| s.trim().parse::<u32>()).collect();
+                    let list = parsed.map_err(|_| "bad --max-grid (use e.g. 66,70,74,80)")?;
+                    if list.is_empty() {
+                        return Err("--max-grid cannot be empty".to_string());
+                    }
+                    cli.max_grid = list;
+                }
+                "--stop-grid" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--stop-grid csv")?;
+                    let parsed: Result<Vec<u32>, _> =
+                        v.split(',').map(|s| s.trim().parse::<u32>()).collect();
+                    let list = parsed.map_err(|_| "bad --stop-grid (use e.g. 38,42,46)")?;
+                    if list.is_empty() {
+                        return Err("--stop-grid cannot be empty".to_string());
+                    }
+                    cli.stop_grid = list;
+                }
+                other => return Err(format!("unknown flag: {other}")),
+            }
+            i += 1;
+        }
+        Ok(cli)
+    }
+
+    fn apply_file_config(&mut self, fc: FileConfig) -> Result<(), String> {
+        if let Some(p) = fc.preset {
+            self.preset = match p.as_str() {
+                "favorite-15m" => Preset::Favorite15m,
+                "underdog-2m" => Preset::Underdog2m,
+                other => return Err(format!("unknown preset in config: {other}")),
+            };
+        }
+        if let Some(assets) = fc.assets
+            && !assets.is_empty()
+        {
+            self.assets = assets.iter().map(|s| AssetId::from_tag(s)).collect();
+        }
+        if let Some(s) = fc.stake_usd {
+            self.stake_micro = dollars_to_micro(&s)?;
+        }
+        if let Some(s) = fc.min_price_cents {
+            self.min_price_ppm = cents_to_ppm(&s)?;
+        }
+        if let Some(s) = fc.max_price_cents {
+            self.max_price_ppm = cents_to_ppm(&s)?;
+        }
+        if let Some(s) = fc.stop_bid_cents {
+            self.stop_bid_ppm = cents_to_ppm(&s)?;
+        }
+        if let Some(eg) = fc.edge_gate {
+            self.no_edge_gate = !eg;
+        }
+        if let Some(d) = fc.max_daily_loss_usd {
+            self.max_daily_loss_usd = d;
+        }
+        if let Some(m) = fc.max_open {
+            self.max_open_positions = m;
+        }
+        if let Some(h) = fc.heartbeat_ms {
+            self.heartbeat_ms = Some(h);
+        }
+        if let Some(c) = fc.initial_cash {
+            self.initial_cash_usd = c;
+        }
+        if let Some(j) = fc.journal {
+            self.journal_path = Some(PathBuf::from(j));
+        }
+        if let Some(r) = fc.record {
+            self.record_path = Some(PathBuf::from(r));
+        }
+        Ok(())
+    }
+
+    fn build_strategy(&self) -> Box<dyn Strategy> {
+        match self.preset {
+            Preset::Favorite15m => Box::new(Favorite15m::new(Favorite15mConfig {
+                stake_micro: self.stake_micro,
+                min_price_ppm: self.min_price_ppm,
+                max_price_ppm: self.max_price_ppm,
+                no_edge_gate: self.no_edge_gate,
+                stop_bid_ppm: self.stop_bid_ppm,
+                ..Default::default()
+            })),
+            Preset::Underdog2m => Box::new(Underdog2m::new(Underdog2mConfig {
+                stake_micro: self.stake_micro,
+                min_price_ppm: self.min_price_ppm.min(380_000),
+                max_price_ppm: self.max_price_ppm.min(450_000),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn build_filters(&self) -> Vec<MarketFilter> {
+        self.assets
+            .iter()
+            .cloned()
+            .map(|a| match self.preset {
+                Preset::Favorite15m => MarketFilter::crypto_15m(a),
+                Preset::Underdog2m => MarketFilter::crypto_2m(a),
+            })
+            .collect()
+    }
+
+    fn build_risk(&self) -> RiskConfig {
+        RiskConfig {
+            max_daily_loss_usd: self.max_daily_loss_usd,
+            max_open_positions: self.max_open_positions,
+            max_order_stake_micro: self.stake_micro.max(5_000_000),
+            cancel_cooldown_ms: 5_000,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .compact()
+        .try_init();
+
+    let cli = match Cli::parse() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    match cli.cmd {
+        Command::Init => {
+            let target = cli.input_path.unwrap_or_else(|| PathBuf::from("tiny.toml"));
+            if target.exists() {
+                eprintln!("refusing to overwrite existing {}", target.display());
+                std::process::exit(1);
+            }
+            if let Err(e) = fs::write(&target, STARTER_TOML) {
+                eprintln!("failed to write {}: {e}", target.display());
+                std::process::exit(1);
+            }
+            println!(
+                "Created {} — run `tinyxyz-run paper --config {}` to test!",
+                target.display(),
+                target.display()
+            );
+        }
+        Command::Doctor => {
+            let env_cfg = EnvConfig::load();
+            println!("=== tinyxyz-run doctor ===");
+            println!(
+                "  .env file      : {}",
+                if env_cfg.loaded_dotenv() {
+                    "loaded (shell vars take priority)"
+                } else {
+                    "not found in CWD (using shell env only)"
+                }
+            );
+            println!(
+                "  read creds     : {}",
+                if env_cfg.has_read_creds() {
+                    "OK (TINY_ADDRESS, TINY_API_KEY, TINY_SECRET)"
+                } else {
+                    "missing (paper mode still works)"
+                }
+            );
+            println!(
+                "  signing creds  : {}",
+                if env_cfg.has_signing_creds() {
+                    "OK (TINY_SIGNER_KEY, TINY_WALLET)"
+                } else {
+                    "missing (required for `live`)"
+                }
+            );
+            println!(
+                "  pyth token     : {}",
+                if env_cfg.pyth_token().is_some() {
+                    "present"
+                } else {
+                    "not set (Binance fallback active)"
+                }
+            );
+            let client = match env_cfg.build_tiny_client() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("  TinyClient     : ERROR ({e})");
+                    std::process::exit(1);
+                }
+            };
+            match client.status().await {
+                Ok(s) => println!("  Tiny venue     : OK (mode={})", s.body.mode),
+                Err(e) => println!("  Tiny venue     : ERROR ({e})"),
+            }
+            match client.sync_clock().await {
+                Ok(c) => println!(
+                    "  Tiny clock     : OK (offset={}ms, rtt={}ms)",
+                    c.offset_ms, c.rtt_ms
+                ),
+                Err(e) => println!("  Tiny clock     : ERROR ({e})"),
+            }
+            if client.can_read_account() {
+                match client.balance(None).await {
+                    Ok(b) => {
+                        let av =
+                            b.figures.available.parse::<u128>().unwrap_or(0) as f64 / 1_000_000.0;
+                        let lk = b.figures.locked.parse::<u128>().unwrap_or(0) as f64 / 1_000_000.0;
+                        println!(
+                            "  Tiny balance   : OK (available=${av:.2}, locked=${lk:.2}, total=${:.2})",
+                            av + lk
+                        );
+                    }
+                    Err(e) => println!("  Tiny balance   : ERROR ({e})"),
+                }
+            }
+            let pyth_tok = env_cfg.pyth_token();
+            for asset in &cli.assets {
+                let status = probe_pyth_entitlement(asset, pyth_tok.as_deref()).await;
+                println!("  Pyth {:<9} : {status}", asset.tag().to_ascii_uppercase());
+            }
+        }
+        Command::Stats => {
+            let Some(path) = cli.journal_path.or(cli.input_path) else {
+                eprintln!("stats requires --journal <path.jsonl>");
+                std::process::exit(1);
+            };
+            match summarize_jsonl_file(&path) {
+                Ok(s) => {
+                    println!(
+                        "Journal summary ({}):\n\
+                         \x20 fills={} wins={} losses={} stops={} win_rate={:.1}%\n\
+                         \x20 avg_entry={:.1}c avg_win=${:.2} avg_loss=${:.2} profit_factor={:.2} expectancy=${:+.2}/trade\n\
+                         \x20 realized_pnl=${:+.2} max_drawdown=${:.2}",
+                        path.display(),
+                        s.fills,
+                        s.wins,
+                        s.losses,
+                        s.stops,
+                        s.win_rate_pct,
+                        s.avg_entry_cents,
+                        s.avg_win_usd,
+                        s.avg_loss_usd,
+                        s.profit_factor,
+                        s.expectancy_usd,
+                        s.realized_pnl_usd,
+                        s.max_drawdown_usd
+                    );
+                }
+                Err(e) => {
+                    eprintln!("stats failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Replay => {
+            let Some(path) = &cli.input_path else {
+                eprintln!("replay requires --input <ticks.jsonl>");
+                std::process::exit(1);
+            };
+            let ticks = match load_recorded_ticks(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+            let mut strat = cli.build_strategy();
+            let rep = run_replay(
+                strat.name().to_string(),
+                &ticks,
+                strat.as_mut(),
+                cli.build_risk(),
+                cli.initial_cash_usd,
+            )
+            .await;
+            println!(
+                "[replay] {} | ticks={} fills={} stats={}W-{}L (stops={}) win_rate={:.1}% avg_entry={:.1}c pnl=${:+.2} cash=${:.2}",
+                rep.label,
+                rep.ticks_processed,
+                rep.summary.fills,
+                rep.summary.wins,
+                rep.summary.losses,
+                rep.summary.stops,
+                rep.summary.win_rate_pct,
+                rep.summary.avg_entry_cents,
+                rep.summary.realized_pnl_usd,
+                rep.final_cash_usd
+            );
+        }
+        Command::Sweep => {
+            let Some(path) = &cli.input_path else {
+                eprintln!("sweep requires --input <ticks.jsonl>");
+                std::process::exit(1);
+            };
+            let ticks = match load_recorded_ticks(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            };
+            let base = Favorite15mConfig {
+                stake_micro: cli.stake_micro,
+                min_price_ppm: cli.min_price_ppm,
+                no_edge_gate: cli.no_edge_gate,
+                ..Default::default()
+            };
+            let reports = sweep_favorite_15m(
+                &ticks,
+                base,
+                &cli.max_grid,
+                &cli.stop_grid,
+                cli.build_risk(),
+                cli.initial_cash_usd,
+            )
+            .await;
+            println!("Sweep results ({} ticks):", ticks.len());
+            for r in reports {
+                println!(
+                    "  {:24} | fills={:2} {}W-{}L (stops={}) wr={:5.1}% avg={:4.1}c pf={:4.2} exp=${:+5.2} pnl=${:+6.2} dd=${:.2}",
+                    r.label,
+                    r.summary.fills,
+                    r.summary.wins,
+                    r.summary.losses,
+                    r.summary.stops,
+                    r.summary.win_rate_pct,
+                    r.summary.avg_entry_cents,
+                    r.summary.profit_factor,
+                    r.summary.expectancy_usd,
+                    r.summary.realized_pnl_usd,
+                    r.summary.max_drawdown_usd
+                );
+            }
+        }
+        Command::Paper | Command::Live => {
+            let env_cfg = EnvConfig::load();
+            let client = match env_cfg.build_tiny_client() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("TinyClient init failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let pyth_token = env_cfg.pyth_token();
+            let strategy = cli.build_strategy();
+            let hb_ms = cli
+                .heartbeat_ms
+                .or_else(|| strategy.uses_resting_orders().then_some(15_000));
+            let asset_list: Vec<&str> = cli.assets.iter().map(AssetId::tag).collect();
+            println!(
+                "=== tinyxyz-run {} ===\n\
+                 \x20 preset={} assets={} band={}c-{}c stop={}c stake=${}\n\
+                 \x20 max_daily_loss=-${:.2} max_open={} heartbeat={}",
+                if cli.cmd == Command::Live {
+                    "LIVE"
+                } else {
+                    "PAPER"
+                },
+                strategy.name(),
+                asset_list.join(","),
+                ppm_to_cents(cli.min_price_ppm),
+                ppm_to_cents(cli.max_price_ppm),
+                ppm_to_cents(cli.stop_bid_ppm),
+                micro_to_dollars(u128::from(cli.stake_micro)),
+                cli.max_daily_loss_usd,
+                cli.max_open_positions,
+                hb_ms
+                    .map(|m| format!("{m}ms"))
+                    .unwrap_or_else(|| "off (IOC)".into()),
+            );
+            let venue: Box<dyn ExecutionVenue> = if cli.cmd == Command::Live {
+                match TinyLiveVenue::connect(
+                    std::sync::Arc::clone(&client),
+                    hb_ms,
+                    strategy.uses_resting_orders(),
+                )
+                .await
+                {
+                    Ok(v) => Box::new(v),
+                    Err(e) => {
+                        eprintln!("TinyLiveVenue init failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                Box::new(PaperVenue::new(cli.initial_cash_usd))
+            };
+
+            let mut feeds: HashMap<AssetId, Box<dyn MarketSignalFeed>> = HashMap::new();
+            for asset in &cli.assets {
+                feeds.insert(
+                    asset.clone(),
+                    Box::new(CompositeSpotFeed::spawn_with_token(
+                        asset.clone(),
+                        pyth_token.clone(),
+                    )),
+                );
+            }
+
+            let cfg = EngineConfig {
+                filters: cli.build_filters(),
+                risk: cli.build_risk(),
+                duration_secs: cli.duration_secs,
+                journal_path: cli.journal_path,
+                record_ticks_path: cli.record_path,
+                ..Default::default()
+            };
+
+            let engine = Engine::new(cfg, client, feeds, strategy, venue);
+            match engine.run().await {
+                Ok(st) => {
+                    println!(
+                        "[tinyxyz-run] finished | mode={} strategy={} stats={}W-{}L stops={} pnl=${:+.2}",
+                        st.mode, st.strategy, st.wins, st.losses, st.stops, st.realized_pnl_usd
+                    );
+                }
+                Err(e) => {
+                    eprintln!("engine error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starter_toml_parses_cleanly() {
+        let fc: FileConfig = toml::from_str(STARTER_TOML).expect("valid starter toml");
+        assert_eq!(fc.preset.as_deref(), Some("favorite-15m"));
+        assert_eq!(
+            fc.assets.as_deref(),
+            Some(&["btc".into(), "eth".into()][..])
+        );
+        assert_eq!(fc.max_open, Some(2));
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "tinyxyz-smoke"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Live read-only smoke test against Tiny production hosts"
+
+[dependencies]
+tinyxyz = { path = "../tinyxyz" }
+tokio.workspace = true
+
+[lints]
+workspace = true

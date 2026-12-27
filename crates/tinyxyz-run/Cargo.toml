@@ -1,0 +1,19 @@
+[package]
+name = "tinyxyz-run"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Out-of-the-box multi-asset CLI runner, replayer, sweeper, and journal analyzer for Tiny"
+
+[dependencies]
+tinyxyz = { path = "../tinyxyz" }
+tinyxyz-engine = { path = "../tinyxyz-engine" }
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
