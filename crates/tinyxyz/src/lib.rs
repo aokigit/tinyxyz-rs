@@ -17,6 +17,7 @@ pub mod orderbook;
 pub mod salt;
 pub mod signing;
 pub mod snapshot;
+pub mod typed;
 pub mod types;
 pub mod units;
 pub mod user_stream;

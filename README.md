@@ -189,6 +189,16 @@ chmod 600 ~/.config/tinyxyz/.env
 
 ---
 
+## Benchmarks (`criterion`)
+
+Measured on Apple Silicon (`cargo bench -p tinyxyz-engine`):
+
+| Hot Path | Median Latency | Throughput |
+| :--- | :---: | :---: |
+| `OrderBook::apply` (2 price deltas + BBO lookup) | **29.9 ns** | ~33M ops/s |
+| `Favorite15m::on_tick` + `PortfolioRiskGuard` | **423 ns** | ~2.3M ticks/s |
+| `sign_order` (native secp256k1 EIP-712) | **79.7 µs** | ~12.5k orders/s |
+
 ## Development & Verification
 
 ```bash
@@ -197,6 +207,7 @@ cargo test --workspace
 cargo check --workspace --examples
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo bench -p tinyxyz-engine
 cargo run --bin tinyxyz-smoke
 ```
 
