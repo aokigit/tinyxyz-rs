@@ -19,6 +19,14 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+alloy-primitives.workspace = true
+criterion = "0.5"
+
+[[bench]]
+name = "hot_path"
+harness = false
+
 [lints.clippy]
 unwrap_used = "warn"
 print_stdout = "warn"
