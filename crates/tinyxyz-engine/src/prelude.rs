@@ -7,7 +7,7 @@
 pub use crate::catalog::{MAX_WS_MARKETS, MarketFilter, MarketRegistry};
 pub use crate::engine::{Engine, EngineBuilder, EngineCommand, EngineConfig, EngineHandle};
 pub use crate::env_config::EnvConfig;
-pub use crate::feeds::{CompositeSpotFeed, MarketSignalFeed, StaticSignalFeed};
+pub use crate::feeds::{CompositeSpotFeed, FeedConfig, MarketSignalFeed, StaticSignalFeed};
 pub use crate::journal::{JournalRecord, JournalSummary, JournalWriter, summarize_jsonl_file};
 pub use crate::live::TinyLiveVenue;
 pub use crate::paper::PaperVenue;

@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 
 use crate::catalog::{MarketFilter, MarketRegistry};
 use crate::env_config::EnvConfig;
-use crate::feeds::{CompositeSpotFeed, MarketSignalFeed};
+use crate::feeds::{CompositeSpotFeed, FeedConfig, MarketSignalFeed};
 use crate::journal::{JournalRecord, JournalWriter};
 use crate::live::TinyLiveVenue;
 use crate::paper::PaperVenue;
@@ -650,6 +650,12 @@ impl EngineBuilder {
 
     pub fn with_feed(mut self, asset: AssetId, feed: Box<dyn MarketSignalFeed>) -> Self {
         self.custom_feeds.insert(asset, feed);
+        self
+    }
+
+    pub fn with_feed_config(mut self, asset: AssetId, cfg: FeedConfig) -> Self {
+        let feed = CompositeSpotFeed::spawn_with_config(asset.clone(), cfg);
+        self.custom_feeds.insert(asset, Box::new(feed));
         self
     }
 

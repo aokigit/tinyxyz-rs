@@ -15,6 +15,67 @@ use crate::types::{AssetId, SignalTick};
 pub const DEFAULT_MAX_STALE_MS: u64 = 5_000;
 /// Pyth SSE staleness window (ms) before falling back to Binance mid.
 pub const PYTH_STALE_MS: u64 = 15_000;
+pub const DEFAULT_PYTH_HERMES_URL: &str = "https://hermes.pyth.network";
+pub const DEFAULT_BINANCE_WS_BASES: [&str; 2] = [
+    "wss://stream.binance.com:9443/ws",
+    "wss://data-stream.binance.vision/ws",
+];
+
+/// Configurable external feed endpoints and symbol/feed-id overrides for [`CompositeSpotFeed`].
+///
+/// Decouples feed providers from hardcoded URLs so users can point at private Pyth Hermes
+/// endpoints, regional exchange mirrors, or newly listed Tiny assets (e.g. SOL) without
+/// modifying library code.
+#[derive(Debug, Clone)]
+pub struct FeedConfig {
+    pub pyth_base_url: String,
+    pub pyth_feed_id: Option<String>,
+    pub pyth_token: Option<String>,
+    pub binance_ws_bases: Vec<String>,
+    pub binance_symbol: Option<String>,
+    pub max_stale_ms: u64,
+}
+
+impl FeedConfig {
+    pub fn for_asset(asset: &AssetId, pyth_token: Option<String>) -> Self {
+        Self {
+            pyth_base_url: DEFAULT_PYTH_HERMES_URL.to_string(),
+            pyth_feed_id: asset.pyth_feed_id().map(ToString::to_string),
+            pyth_token,
+            binance_ws_bases: DEFAULT_BINANCE_WS_BASES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            binance_symbol: asset.binance_symbol(),
+            max_stale_ms: DEFAULT_MAX_STALE_MS,
+        }
+    }
+
+    pub fn with_pyth_base_url(mut self, url: impl Into<String>) -> Self {
+        self.pyth_base_url = url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn with_pyth_feed_id(mut self, feed_id: impl Into<String>) -> Self {
+        self.pyth_feed_id = Some(feed_id.into());
+        self
+    }
+
+    pub fn with_binance_ws_bases(mut self, bases: Vec<String>) -> Self {
+        self.binance_ws_bases = bases;
+        self
+    }
+
+    pub fn with_binance_symbol(mut self, sym: Option<String>) -> Self {
+        self.binance_symbol = sym;
+        self
+    }
+
+    pub fn with_max_stale_ms(mut self, ms: u64) -> Self {
+        self.max_stale_ms = ms;
+        self
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PythTick {
@@ -111,15 +172,19 @@ pub fn compose_signal(
     })
 }
 
-fn spawn_pyth_task(asset: &AssetId, token: Option<String>) -> watch::Receiver<Option<PythTick>> {
+fn spawn_pyth_task(
+    base_url: String,
+    feed_id: Option<String>,
+    token: Option<String>,
+) -> watch::Receiver<Option<PythTick>> {
     let (tx, rx) = watch::channel(None);
-    let (Some(token), Some(feed_id)) =
-        (token.filter(|v| !v.trim().is_empty()), asset.pyth_feed_id())
-    else {
+    let (Some(token), Some(feed_id)) = (
+        token.filter(|v| !v.trim().is_empty()),
+        feed_id.filter(|v| !v.trim().is_empty()),
+    ) else {
         return rx;
     };
-    let url =
-        format!("https://hermes.pyth.network/v2/updates/price/stream?ids[]={feed_id}&parsed=true");
+    let url = format!("{base_url}/v2/updates/price/stream?ids[]={feed_id}&parsed=true");
     tokio::spawn(async move {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -154,15 +219,21 @@ fn spawn_pyth_task(asset: &AssetId, token: Option<String>) -> watch::Receiver<Op
     rx
 }
 
-fn spawn_binance_task(asset: &AssetId) -> watch::Receiver<Option<BinanceTick>> {
+fn spawn_binance_task(
+    ws_bases: Vec<String>,
+    symbol: Option<String>,
+) -> watch::Receiver<Option<BinanceTick>> {
     let (tx, rx) = watch::channel(None);
-    let Some(sym) = asset.binance_symbol() else {
+    let Some(sym) = symbol.filter(|v| !v.trim().is_empty()) else {
         return rx;
     };
-    let urls = [
-        format!("wss://stream.binance.com:9443/ws/{sym}@bookTicker"),
-        format!("wss://data-stream.binance.vision/ws/{sym}@bookTicker"),
-    ];
+    if ws_bases.is_empty() {
+        return rx;
+    }
+    let urls: Vec<String> = ws_bases
+        .into_iter()
+        .map(|base| format!("{}/{sym}@bookTicker", base.trim_end_matches('/')))
+        .collect();
     tokio::spawn(async move {
         let mut idx = 0_usize;
         let mut history: VecDeque<(u64, f64)> = VecDeque::with_capacity(256);
@@ -226,20 +297,17 @@ pub struct CompositeSpotFeed {
 impl CompositeSpotFeed {
     pub fn spawn(asset: AssetId) -> Self {
         let token = EnvConfig::load().pyth_token();
-        Self::spawn_with_options(asset, token, DEFAULT_MAX_STALE_MS)
+        Self::spawn_with_config(asset.clone(), FeedConfig::for_asset(&asset, token))
     }
 
     pub fn spawn_with_token(asset: AssetId, pyth_token: Option<String>) -> Self {
-        Self::spawn_with_options(asset, pyth_token, DEFAULT_MAX_STALE_MS)
+        Self::spawn_with_config(asset.clone(), FeedConfig::for_asset(&asset, pyth_token))
     }
 
-    pub fn spawn_with_options(
-        asset: AssetId,
-        pyth_token: Option<String>,
-        max_stale_ms: u64,
-    ) -> Self {
-        let pyth_rx = spawn_pyth_task(&asset, pyth_token);
-        let binance_rx = spawn_binance_task(&asset);
+    pub fn spawn_with_config(asset: AssetId, cfg: FeedConfig) -> Self {
+        let max_stale_ms = cfg.max_stale_ms;
+        let pyth_rx = spawn_pyth_task(cfg.pyth_base_url, cfg.pyth_feed_id, cfg.pyth_token);
+        let binance_rx = spawn_binance_task(cfg.binance_ws_bases, cfg.binance_symbol);
         let (combined_tx, combined_rx) = watch::channel(None);
 
         let mut p_rx = pyth_rx.clone();
@@ -409,5 +477,18 @@ mod tests {
             ts_ms: 90_000,
         });
         assert!(compose_signal(stale_pyth, stale_bin, now, 5_000).is_none());
+    }
+
+    #[test]
+    fn feed_config_supports_custom_assets_and_endpoint_overrides() {
+        let sol = AssetId::from_tag("sol");
+        let cfg = FeedConfig::for_asset(&sol, None)
+            .with_pyth_base_url("https://custom-hermes.example.com/")
+            .with_pyth_feed_id("0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d")
+            .with_max_stale_ms(3_000);
+        assert_eq!(cfg.pyth_base_url, "https://custom-hermes.example.com");
+        assert_eq!(cfg.binance_symbol.as_deref(), Some("solusdt"));
+        assert_eq!(cfg.max_stale_ms, 3_000);
+        assert!(cfg.pyth_feed_id.is_some());
     }
 }
