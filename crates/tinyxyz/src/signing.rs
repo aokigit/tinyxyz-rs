@@ -3,7 +3,7 @@
 //! Verified byte-for-byte against Tiny's official documentation test vectors.
 
 use alloy_primitives::{Address, B256, U256, address, keccak256};
-use alloy_signer::SignerSync;
+use alloy_signer::{Signer, SignerSync};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{Eip712Domain, SolStruct, sol};
 use std::str::FromStr;
@@ -93,20 +93,28 @@ pub enum CancelTerms {
 }
 
 pub fn order_domain() -> Eip712Domain {
+    order_domain_for(CHAIN_ID)
+}
+
+pub fn order_domain_for(chain_id: u64) -> Eip712Domain {
     alloy_sol_types::eip712_domain! {
         name: "TinyExchange",
         version: "1",
-        chain_id: CHAIN_ID,
+        chain_id: chain_id,
         verifying_contract: EXCHANGE_CONTRACT,
     }
 }
 
 pub fn cancel_domain() -> Eip712Domain {
+    cancel_domain_for(CHAIN_ID)
+}
+
+pub fn cancel_domain_for(chain_id: u64) -> Eip712Domain {
     let venue_salt = keccak256("tiny".as_bytes());
     alloy_sol_types::eip712_domain! {
         name: "TinyAuthDomain",
         version: "1",
-        chain_id: CHAIN_ID,
+        chain_id: chain_id,
         salt: venue_salt,
     }
 }
@@ -162,12 +170,7 @@ fn format_sig(bytes: [u8; 65]) -> Result<String, TinyError> {
     Ok(format!("0x{}", hex::encode(bytes)))
 }
 
-/// Signs a Tiny `Order` synchronously (native secp256k1, sub-millisecond).
-pub fn sign_order(
-    signer: &PrivateKeySigner,
-    id: SigningIdentity,
-    o: &OrderTerms,
-) -> Result<String, TinyError> {
+fn build_order_hash(id: SigningIdentity, o: &OrderTerms, chain_id: u64) -> B256 {
     let msg = Order {
         wallet: id.wallet,
         account: id.account,
@@ -183,19 +186,39 @@ pub fn sign_order(
         salt: word_u64(o.salt),
         deadline: U256::from(o.deadline),
     };
-    let hash = msg.eip712_signing_hash(&order_domain());
+    msg.eip712_signing_hash(&order_domain_for(chain_id))
+}
+
+/// Signs a Tiny `Order` synchronously (native secp256k1, sub-millisecond).
+pub fn sign_order(
+    signer: &PrivateKeySigner,
+    id: SigningIdentity,
+    o: &OrderTerms,
+) -> Result<String, TinyError> {
+    let hash = build_order_hash(id, o, CHAIN_ID);
     let sig = signer
         .sign_hash_sync(&hash)
         .map_err(|e| TinyError::Signing(format!("order sign failed: {e}")))?;
     format_sig(sig.as_bytes())
 }
 
-/// Signs a Tiny `Cancel` (or heartbeat window consent) synchronously.
-pub fn sign_cancel(
-    signer: &PrivateKeySigner,
+/// Signs a Tiny `Order` asynchronously using any `alloy_signer::Signer`
+/// (supports local keys, AWS/GCP KMS, Ledger/Trezor, or MPC signers).
+pub async fn sign_order_async(
+    signer: &(dyn Signer + Send + Sync),
     id: SigningIdentity,
-    c: &CancelTerms,
+    o: &OrderTerms,
+    chain_id: u64,
 ) -> Result<String, TinyError> {
+    let hash = build_order_hash(id, o, chain_id);
+    let sig = signer
+        .sign_hash(&hash)
+        .await
+        .map_err(|e| TinyError::Signing(format!("order sign failed: {e}")))?;
+    format_sig(sig.as_bytes())
+}
+
+fn build_cancel_hash(id: SigningIdentity, c: &CancelTerms, chain_id: u64) -> B256 {
     let mut msg = Cancel {
         wallet: id.wallet,
         account: id.account,
@@ -266,9 +289,33 @@ pub fn sign_cancel(
             msg.deadline = U256::from(*deadline);
         }
     }
-    let hash = msg.eip712_signing_hash(&cancel_domain());
+    msg.eip712_signing_hash(&cancel_domain_for(chain_id))
+}
+
+/// Signs a Tiny `Cancel` (or heartbeat window consent) synchronously.
+pub fn sign_cancel(
+    signer: &PrivateKeySigner,
+    id: SigningIdentity,
+    c: &CancelTerms,
+) -> Result<String, TinyError> {
+    let hash = build_cancel_hash(id, c, CHAIN_ID);
     let sig = signer
         .sign_hash_sync(&hash)
+        .map_err(|e| TinyError::Signing(format!("cancel sign failed: {e}")))?;
+    format_sig(sig.as_bytes())
+}
+
+/// Signs a Tiny `Cancel` (or heartbeat window consent) asynchronously using any `alloy_signer::Signer`.
+pub async fn sign_cancel_async(
+    signer: &(dyn Signer + Send + Sync),
+    id: SigningIdentity,
+    c: &CancelTerms,
+    chain_id: u64,
+) -> Result<String, TinyError> {
+    let hash = build_cancel_hash(id, c, chain_id);
+    let sig = signer
+        .sign_hash(&hash)
+        .await
         .map_err(|e| TinyError::Signing(format!("cancel sign failed: {e}")))?;
     format_sig(sig.as_bytes())
 }

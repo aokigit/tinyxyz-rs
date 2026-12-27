@@ -44,8 +44,13 @@ pub struct MarketStreamHandle {
 }
 
 impl MarketStreamHandle {
-    /// Spawns the lock-free market stream actor on the current Tokio runtime.
+    /// Spawns the lock-free market stream actor on Tiny's default production feed URL.
     pub fn spawn(initial_markets: Vec<String>) -> Self {
+        Self::spawn_with_url(MARKET_WS_URL.to_string(), initial_markets)
+    }
+
+    /// Spawns the lock-free market stream actor against a custom WebSocket URL.
+    pub fn spawn_with_url(ws_url: String, initial_markets: Vec<String>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (events_tx, _) = broadcast::channel(512);
         let books = Arc::new(ArcSwap::from_pointee(HashMap::new()));
@@ -57,6 +62,7 @@ impl MarketStreamHandle {
 
         tokio::spawn(async move {
             run_market_actor(
+                ws_url,
                 initial_markets,
                 cmd_rx,
                 actor_events,
@@ -120,6 +126,7 @@ fn unsubscribe_msg(ids: &[String]) -> String {
 }
 
 async fn run_market_actor(
+    ws_url: String,
     initial_markets: Vec<String>,
     mut cmd_rx: mpsc::Receiver<MarketCmd>,
     events_tx: broadcast::Sender<MarketEvent>,
@@ -140,7 +147,7 @@ async fn run_market_actor(
         ready.clear();
         ready_pub.store(Arc::new(ready.clone()));
 
-        let ws_stream = match connect_async(MARKET_WS_URL).await {
+        let ws_stream = match connect_async(ws_url.as_str()).await {
             Ok((ws, _)) => {
                 attempt = 0;
                 ws

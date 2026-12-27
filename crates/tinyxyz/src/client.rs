@@ -4,7 +4,7 @@
 //! for monotonic salts — zero `Mutex`.
 
 use alloy_primitives::{Address, B256};
-use alloy_signer_local::PrivateKeySigner;
+use alloy_signer::Signer;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -22,9 +22,11 @@ use crate::bodies::{
 use crate::cred::{ApiCredentials, cred_header, is_hex_address, is_hex_market_id};
 use crate::errors::{ApiError, Host, OutcomeUnknownError, TinyError, redact};
 use crate::fees::minimum_size_problem;
+use crate::market_stream::MARKET_WS_URL;
 use crate::salt::SaltCounter;
 use crate::signing::{
-    CancelTerms, OrderTerms, SigningIdentity, sign_cancel, sign_order, signer_from_private_key,
+    CHAIN_ID, CancelTerms, OrderTerms, SigningIdentity, sign_cancel_async, sign_order_async,
+    signer_from_private_key,
 };
 use crate::snapshot::{ParsedSnapshot, parse_snapshot};
 use crate::types::{
@@ -34,11 +36,81 @@ use crate::types::{
     TopPage, VenueStatusBody, VenueTimeBody,
 };
 use crate::units::{Kind, Side, amount_problem, price_problem};
+use crate::user_stream::USER_WS_URL;
 
 pub const TRADE_URL: &str = "https://trade.tiny.xyz";
 pub const ACCOUNT_URL: &str = "https://account.tiny.xyz";
 pub const FEED_URL: &str = "https://feed.tiny.xyz";
 pub const CATALOG_URL: &str = "https://api.tiny.xyz";
+
+/// Configurable Tiny API endpoints and EIP-712 chain ID (defaults to production).
+///
+/// Override for staging/testnet hosts, regional proxies, or local `httpmock` tests.
+#[derive(Debug, Clone)]
+pub struct EndpointConfig {
+    pub trade_url: String,
+    pub account_url: String,
+    pub feed_url: String,
+    pub catalog_url: String,
+    pub market_ws_url: String,
+    pub user_ws_url: String,
+    pub chain_id: u64,
+}
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        Self::production()
+    }
+}
+
+impl EndpointConfig {
+    pub fn production() -> Self {
+        Self {
+            trade_url: TRADE_URL.to_string(),
+            account_url: ACCOUNT_URL.to_string(),
+            feed_url: FEED_URL.to_string(),
+            catalog_url: CATALOG_URL.to_string(),
+            market_ws_url: MARKET_WS_URL.to_string(),
+            user_ws_url: USER_WS_URL.to_string(),
+            chain_id: CHAIN_ID,
+        }
+    }
+
+    pub fn with_trade_url(mut self, url: impl Into<String>) -> Self {
+        self.trade_url = url.into();
+        self
+    }
+
+    pub fn with_account_url(mut self, url: impl Into<String>) -> Self {
+        self.account_url = url.into();
+        self
+    }
+
+    pub fn with_feed_url(mut self, url: impl Into<String>) -> Self {
+        self.feed_url = url.into();
+        self
+    }
+
+    pub fn with_catalog_url(mut self, url: impl Into<String>) -> Self {
+        self.catalog_url = url.into();
+        self
+    }
+
+    pub fn with_market_ws_url(mut self, url: impl Into<String>) -> Self {
+        self.market_ws_url = url.into();
+        self
+    }
+
+    pub fn with_user_ws_url(mut self, url: impl Into<String>) -> Self {
+        self.user_ws_url = url.into();
+        self
+    }
+
+    pub fn with_chain_id(mut self, chain_id: u64) -> Self {
+        self.chain_id = chain_id;
+        self
+    }
+}
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_RETRIES: u32 = 4;
@@ -83,8 +155,9 @@ pub struct ClockSync {
 
 pub struct TinyClient {
     http: reqwest::Client,
+    endpoints: EndpointConfig,
     credentials: Option<ApiCredentials>,
-    signer: Option<PrivateKeySigner>,
+    signer: Option<Arc<dyn Signer + Send + Sync>>,
     wallet: Option<Address>,
     clock_offset_ms: AtomicI64,
     clock_synced: AtomicBool,
@@ -93,7 +166,7 @@ pub struct TinyClient {
 }
 
 impl TinyClient {
-    /// Builds a client from standard `TINY_*` environment variables.
+    /// Builds a client from standard `TINY_*` environment variables against production hosts.
     pub fn from_env() -> Result<Arc<Self>, TinyError> {
         let get = |k: &str| env::var(k).ok().filter(|v| !v.trim().is_empty());
         Self::new(
@@ -112,15 +185,41 @@ impl TinyClient {
         signer_key: Option<String>,
         wallet_str: Option<String>,
     ) -> Result<Arc<Self>, TinyError> {
-        let mut secrets = Vec::new();
+        let signer: Option<Arc<dyn Signer + Send + Sync>> = match signer_key.as_deref() {
+            Some(key) => Some(Arc::new(signer_from_private_key(key)?)),
+            None => None,
+        };
+        let mut extra_secrets = Vec::new();
+        if let Some(sk) = signer_key {
+            extra_secrets.push(sk);
+        }
+        Self::with_options(
+            EndpointConfig::production(),
+            address,
+            api_key,
+            secret,
+            signer,
+            wallet_str,
+            extra_secrets,
+        )
+    }
+
+    /// Builds a client with custom [`EndpointConfig`] and any `alloy_signer::Signer`
+    /// (supports local keys, AWS/GCP KMS, Ledger/Trezor, or MPC signers).
+    pub fn with_options(
+        endpoints: EndpointConfig,
+        address: Option<String>,
+        api_key: Option<String>,
+        secret: Option<String>,
+        signer: Option<Arc<dyn Signer + Send + Sync>>,
+        wallet_str: Option<String>,
+        mut secrets: Vec<String>,
+    ) -> Result<Arc<Self>, TinyError> {
         if let Some(s) = &secret {
             secrets.push(s.clone());
         }
         if let Some(k) = &api_key {
             secrets.push(k.clone());
-        }
-        if let Some(sk) = &signer_key {
-            secrets.push(sk.clone());
         }
 
         let credentials = match (address, api_key, secret) {
@@ -135,11 +234,6 @@ impl TinyClient {
                 Some(c)
             }
             _ => None,
-        };
-
-        let signer = match signer_key {
-            Some(ref key) => Some(signer_from_private_key(key)?),
-            None => None,
         };
 
         let wallet = match wallet_str {
@@ -181,6 +275,7 @@ impl TinyClient {
 
         Ok(Arc::new(Self {
             http,
+            endpoints,
             credentials,
             signer,
             wallet,
@@ -189,6 +284,10 @@ impl TinyClient {
             salts: SaltCounter::new(),
             secrets,
         }))
+    }
+
+    pub fn endpoints(&self) -> &EndpointConfig {
+        &self.endpoints
     }
 
     pub fn address(&self) -> Option<String> {
@@ -245,12 +344,12 @@ impl TinyClient {
         })
     }
 
-    fn base_url(host: Host) -> &'static str {
+    fn base_url(&self, host: Host) -> &str {
         match host {
-            Host::Trade => TRADE_URL,
-            Host::Account => ACCOUNT_URL,
-            Host::Feed => FEED_URL,
-            Host::Catalog => CATALOG_URL,
+            Host::Trade => &self.endpoints.trade_url,
+            Host::Account => &self.endpoints.account_url,
+            Host::Feed => &self.endpoints.feed_url,
+            Host::Catalog => &self.endpoints.catalog_url,
         }
     }
 
@@ -260,11 +359,11 @@ impl TinyClient {
         })
     }
 
-    fn require_signing(&self) -> Result<(&PrivateKeySigner, SigningIdentity), TinyError> {
+    fn require_signing(&self) -> Result<(&(dyn Signer + Send + Sync), SigningIdentity), TinyError> {
         let creds = self.require_creds()?;
         let signer = self
             .signer
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| TinyError::Config("trading requires TINY_SIGNER_KEY".into()))?;
         let wallet = self
             .wallet
@@ -296,7 +395,7 @@ impl TinyClient {
         body: Option<&str>,
         signed: bool,
     ) -> Result<reqwest::Response, TinyError> {
-        let url = format!("{}{path}", Self::base_url(host));
+        let url = format!("{}{path}", self.base_url(host));
         let mut req = self.http.request(method.clone(), &url);
         if let Some(b) = body {
             req = req
@@ -766,7 +865,7 @@ impl TinyClient {
         }
     }
 
-    pub fn prepare_order(&self, input: &OrderInput) -> Result<PreparedOrder, TinyError> {
+    pub async fn prepare_order(&self, input: &OrderInput) -> Result<PreparedOrder, TinyError> {
         let (signer, id) = self.require_signing()?;
         let price = if input.kind == Kind::Market {
             match input.side {
@@ -818,7 +917,7 @@ impl TinyClient {
             salt,
             deadline,
         };
-        let sig = sign_order(signer, id, &terms)?;
+        let sig = sign_order_async(signer, id, &terms, self.endpoints.chain_id).await?;
         let account_hex = format!("{:#x}", id.account);
         let body = new_order_body(
             &OrderBodyFields {
@@ -838,7 +937,7 @@ impl TinyClient {
     }
 
     pub async fn place_order(&self, input: &OrderInput) -> Result<PlaceResult, TinyError> {
-        let mut prepared = self.prepare_order(input)?;
+        let mut prepared = self.prepare_order(input).await?;
         for round in 0..2 {
             match self.post_trade("/v1/orders", &prepared.body, false).await {
                 Ok((_, text, _)) => {
@@ -875,7 +974,9 @@ impl TinyClient {
                             self.salts.next(self.now_ms()).map_err(TinyError::Signing)?;
                         prepared.terms.salt = next_salt;
                         prepared.salt = next_salt;
-                        let sig = sign_order(signer, id, &prepared.terms)?;
+                        let sig =
+                            sign_order_async(signer, id, &prepared.terms, self.endpoints.chain_id)
+                                .await?;
                         let account_hex = format!("{:#x}", id.account);
                         let market_hex = format!("{:#x}", prepared.terms.market_id);
                         prepared.body = new_order_body(
@@ -907,7 +1008,7 @@ impl TinyClient {
     ) -> Result<Frame<OrderBatchResultBody>, TinyError> {
         let mut frames = Vec::with_capacity(inputs.len());
         for inp in inputs {
-            frames.push(self.prepare_order(inp)?.body);
+            frames.push(self.prepare_order(inp).await?.body);
         }
         let body = order_batch_body(&frames)?;
         let (_, text, _) = self.post_trade("/v1/orders/batch", &body, true).await?;
@@ -952,7 +1053,7 @@ impl TinyClient {
             salt,
             deadline,
         };
-        let sig = sign_cancel(signer, id, &terms)?;
+        let sig = sign_cancel_async(signer, id, &terms, self.endpoints.chain_id).await?;
         let body = cancel_order_body(
             &format!("{:#x}", id.account),
             &market_hex,
@@ -981,7 +1082,7 @@ impl TinyClient {
             salt,
             deadline,
         };
-        let sig = sign_cancel(signer, id, &terms)?;
+        let sig = sign_cancel_async(signer, id, &terms, self.endpoints.chain_id).await?;
         let body = cancel_orders_body(
             &format!("{:#x}", id.account),
             &market_hex,
@@ -1011,7 +1112,7 @@ impl TinyClient {
             salt,
             deadline,
         };
-        let sig = sign_cancel(signer, id, &terms)?;
+        let sig = sign_cancel_async(signer, id, &terms, self.endpoints.chain_id).await?;
         let body = cancel_market_body(
             &format!("{:#x}", id.account),
             &market_hex,
@@ -1036,7 +1137,7 @@ impl TinyClient {
             salt,
             deadline,
         };
-        let sig = sign_cancel(signer, id, &terms)?;
+        let sig = sign_cancel_async(signer, id, &terms, self.endpoints.chain_id).await?;
         let body = cancel_all_body(&format!("{:#x}", id.account), side, salt, deadline, &sig)?;
         self.send_cancel("/v1/orders/cancel-all", &terms, body)
             .await
@@ -1050,7 +1151,7 @@ impl TinyClient {
         let salt = self.salts.next(self.now_ms()).map_err(TinyError::Signing)?;
         let consent_owned = if window_ms != 0 {
             let deadline = self.now_seconds() + 120;
-            let sig = sign_cancel(
+            let sig = sign_cancel_async(
                 signer,
                 id,
                 &CancelTerms::HeartbeatWindow {
@@ -1058,7 +1159,9 @@ impl TinyClient {
                     salt,
                     deadline,
                 },
-            )?;
+                self.endpoints.chain_id,
+            )
+            .await?;
             Some((deadline, sig))
         } else {
             None

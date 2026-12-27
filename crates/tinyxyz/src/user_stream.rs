@@ -95,11 +95,12 @@ async fn run_user_actor(
         .into_iter()
         .collect();
 
+    let ws_url = client.endpoints().user_ws_url.clone();
     let mut states: HashMap<String, AccountState> = HashMap::new();
     let mut attempt: u32 = 0;
 
     'reconnect: loop {
-        let ws_stream = match connect_async(USER_WS_URL).await {
+        let ws_stream = match connect_async(ws_url.as_str()).await {
             Ok((ws, _)) => {
                 attempt = 0;
                 ws
