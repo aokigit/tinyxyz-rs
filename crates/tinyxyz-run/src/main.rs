@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 #![deny(dead_code, unused_imports, unused_variables, unused_mut)]
 
+mod tui;
+
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
@@ -32,6 +34,7 @@ use tracing_subscriber::EnvFilter;
 enum Command {
     Init,
     Doctor,
+    Tui,
     Paper,
     Live,
     Replay,
@@ -85,6 +88,7 @@ enum Preset {
 
 struct Cli {
     cmd: Command,
+    tui_live: bool,
     preset: Preset,
     assets: Vec<AssetId>,
     stake_micro: u64,
@@ -110,6 +114,7 @@ fn print_help() {
          \nSUBCOMMANDS:\n\
          \x20 init    Generate a commented starter `tiny.toml` config file\n\
          \x20 doctor  Preflight check: .env, Tiny connectivity/RTT, balance, and Pyth entitlements\n\
+         \x20 tui     Launch interactive lock-free Ratatui terminal UI (defaults to paper; pass --live for real orders)\n\
          \x20 paper   Run live market feeds with PaperVenue (no real orders)\n\
          \x20 live    Run live trading with TinyLiveVenue (requires TINY_* env vars)\n\
          \x20 replay  Deterministically replay recorded JSONL ticks\n\
@@ -117,6 +122,7 @@ fn print_help() {
          \x20 stats   Print win-rate, avg entry, PnL & max drawdown from a JSONL journal\n\
          \nFLAGS:\n\
          \x20 --config <tiny.toml>                 Load defaults from a TOML config (CLI flags override)\n\
+         \x20 --live                               Enable live execution inside `tui` mode (default: paper)\n\
          \x20 --preset <favorite-15m|underdog-2m>  Strategy preset (default: favorite-15m)\n\
          \x20 --assets <csv>                       Assets to trade (default: btc; e.g. btc,eth)\n\
          \x20 --stake-usd <usd>                    Stake per entry (default: 2.00)\n\
@@ -147,6 +153,7 @@ impl Cli {
         let cmd = match args[0].as_str() {
             "init" => Command::Init,
             "doctor" => Command::Doctor,
+            "tui" => Command::Tui,
             "paper" => Command::Paper,
             "live" => Command::Live,
             "replay" => Command::Replay,
@@ -156,6 +163,7 @@ impl Cli {
         };
         let mut cli = Self {
             cmd,
+            tui_live: false,
             preset: Preset::Favorite15m,
             assets: vec![AssetId::Btc],
             stake_micro: 2_000_000,
@@ -198,6 +206,7 @@ impl Cli {
                 "--config" => {
                     i += 1; // already loaded in pre-scan
                 }
+                "--live" => cli.tui_live = true,
                 "--preset" => {
                     i += 1;
                     let v = args.get(i).ok_or("--preset requires a value")?;
@@ -415,13 +424,6 @@ impl Cli {
 
 #[tokio::main]
 async fn main() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .compact()
-        .try_init();
-
     let cli = match Cli::parse() {
         Ok(c) => c,
         Err(e) => {
@@ -429,6 +431,16 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    // Only emit tracing logs to stdout in non-TUI modes so raw-mode rendering stays spotless.
+    if cli.cmd != Command::Tui {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .compact()
+            .try_init();
+    }
 
     match cli.cmd {
         Command::Init => {
@@ -633,7 +645,8 @@ async fn main() {
                 );
             }
         }
-        Command::Paper | Command::Live => {
+        Command::Paper | Command::Live | Command::Tui => {
+            let is_live = cli.cmd == Command::Live || (cli.cmd == Command::Tui && cli.tui_live);
             let env_cfg = EnvConfig::load();
             let client = match env_cfg.build_tiny_client() {
                 Ok(c) => c,
@@ -648,28 +661,26 @@ async fn main() {
                 .heartbeat_ms
                 .or_else(|| strategy.uses_resting_orders().then_some(15_000));
             let asset_list: Vec<&str> = cli.assets.iter().map(AssetId::tag).collect();
-            println!(
-                "=== tinyxyz-run {} ===\n\
-                 \x20 preset={} assets={} band={}c-{}c stop={}c stake=${}\n\
-                 \x20 max_daily_loss=-${:.2} max_open={} heartbeat={}",
-                if cli.cmd == Command::Live {
-                    "LIVE"
-                } else {
-                    "PAPER"
-                },
-                strategy.name(),
-                asset_list.join(","),
-                ppm_to_cents(cli.min_price_ppm),
-                ppm_to_cents(cli.max_price_ppm),
-                ppm_to_cents(cli.stop_bid_ppm),
-                micro_to_dollars(u128::from(cli.stake_micro)),
-                cli.max_daily_loss_usd,
-                cli.max_open_positions,
-                hb_ms
-                    .map(|m| format!("{m}ms"))
-                    .unwrap_or_else(|| "off (IOC)".into()),
-            );
-            let venue: Box<dyn ExecutionVenue> = if cli.cmd == Command::Live {
+            if cli.cmd != Command::Tui {
+                println!(
+                    "=== tinyxyz-run {} ===\n\
+                     \x20 preset={} assets={} band={}c-{}c stop={}c stake=${}\n\
+                     \x20 max_daily_loss=-${:.2} max_open={} heartbeat={}",
+                    if is_live { "LIVE" } else { "PAPER" },
+                    strategy.name(),
+                    asset_list.join(","),
+                    ppm_to_cents(cli.min_price_ppm),
+                    ppm_to_cents(cli.max_price_ppm),
+                    ppm_to_cents(cli.stop_bid_ppm),
+                    micro_to_dollars(u128::from(cli.stake_micro)),
+                    cli.max_daily_loss_usd,
+                    cli.max_open_positions,
+                    hb_ms
+                        .map(|m| format!("{m}ms"))
+                        .unwrap_or_else(|| "off (IOC)".into()),
+                );
+            }
+            let venue: Box<dyn ExecutionVenue> = if is_live {
                 match TinyLiveVenue::connect(
                     std::sync::Arc::clone(&client),
                     hb_ms,
@@ -708,16 +719,40 @@ async fn main() {
             };
 
             let engine = Engine::new(cfg, client, feeds, strategy, venue);
-            match engine.run().await {
-                Ok(st) => {
-                    println!(
-                        "[tinyxyz-run] finished | mode={} strategy={} stats={}W-{}L stops={} pnl=${:+.2}",
-                        st.mode, st.strategy, st.wins, st.losses, st.stops, st.realized_pnl_usd
-                    );
+            if cli.cmd == Command::Tui {
+                let handle = engine.control_handle();
+                let engine_task = tokio::spawn(engine.run());
+                if let Err(e) = tui::run_tui(handle).await {
+                    eprintln!("tui error: {e}");
                 }
-                Err(e) => {
-                    eprintln!("engine error: {e}");
-                    std::process::exit(1);
+                match engine_task.await {
+                    Ok(Ok(st)) => {
+                        println!(
+                            "[tinyxyz-run] finished | mode={} strategy={} stats={}W-{}L stops={} pnl=${:+.2}",
+                            st.mode, st.strategy, st.wins, st.losses, st.stops, st.realized_pnl_usd
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("engine error: {e}");
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        eprintln!("engine task join error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match engine.run().await {
+                    Ok(st) => {
+                        println!(
+                            "[tinyxyz-run] finished | mode={} strategy={} stats={}W-{}L stops={} pnl=${:+.2}",
+                            st.mode, st.strategy, st.wins, st.losses, st.stops, st.realized_pnl_usd
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("engine error: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
         }

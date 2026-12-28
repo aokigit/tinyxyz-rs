@@ -23,7 +23,7 @@
 | :--- | :--- |
 | [`tinyxyz`](crates/tinyxyz) | Lock-free async Rust SDK (REST, `TypedClient`, EIP-712 signing, fee math, `MarketStream`, `UserStream`) |
 | [`tinyxyz-engine`](crates/tinyxyz-engine) | Pluggable strategy runtime (`Strategy`, `MarketSignalFeed`, `ExecutionVenue`), `EngineHandle` control plane, risk guard, JSONL journal, tick recorder, deterministic replay/sweeper, and presets (`Favorite15m`, `Underdog2m`) |
-| [`tinyxyz-run`](crates/tinyxyz-run) | Batteries-included multi-asset CLI (`init`, `doctor`, `paper`, `live`, `replay`, `sweep`, `stats`) |
+| [`tinyxyz-run`](crates/tinyxyz-run) | Batteries-included multi-asset CLI and interactive Ratatui TUI (`init`, `doctor`, `tui`, `paper`, `live`, `replay`, `sweep`, `stats`) |
 | [`tinyxyz-mcp`](crates/tinyxyz-mcp) | Secret-free stdio MCP server (`12` read tools + `4` gated write tools) |
 | [`tinyxyz-smoke`](crates/tinyxyz-smoke) | Live read-only smoke test against Tiny production hosts |
 
@@ -46,7 +46,11 @@ tinyxyz-run doctor --assets btc,eth
 # 4. Generate a starter declarative config (CLI flags always override TOML)
 tinyxyz-run init
 
-# 5. Paper-trade BTC + ETH 15m simultaneously (control verbosity via `RUST_LOG=info|debug`)
+# 5. Launch the interactive lock-free Terminal UI (defaults to paper; pass `--live` for real orders)
+#    Hotkeys: [p] Pause/Resume  [x] Cancel All  [up/down/Tab] Select Market  [q] Quit
+tinyxyz-run tui --config tiny.toml
+
+# 6. Or run headless paper-trading (control verbosity via `RUST_LOG=info|debug`)
 tinyxyz-run paper --config tiny.toml
 
 # 6. Sweep price-band and stop-loss parameters offline on recorded ticks
