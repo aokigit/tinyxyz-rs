@@ -448,9 +448,11 @@ fn render_orderbook(f: &mut Frame<'_>, area: ratatui::layout::Rect, win: Option<
 }
 
 fn render_sparkline(f: &mut Frame<'_>, area: ratatui::layout::Rect, st: &EngineStatus) {
-    let min_v = st.pnl_history.iter().copied().fold(0.0_f64, f64::min);
-    let data: Vec<u64> = st
-        .pnl_history
+    let width = area.width.saturating_sub(2) as usize;
+    let start = st.pnl_history.len().saturating_sub(width.max(1));
+    let slice = &st.pnl_history[start..];
+    let min_v = slice.iter().copied().fold(0.0_f64, f64::min);
+    let data: Vec<u64> = slice
         .iter()
         .map(|v| ((v - min_v) * 100.0).round().max(0.0) as u64 + 1)
         .collect();

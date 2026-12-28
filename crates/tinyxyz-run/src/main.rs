@@ -739,6 +739,9 @@ async fn main() {
                 }
                 match engine_task.await {
                     Ok(Ok(st)) => {
+                        if let Some(reason) = &st.halted_reason {
+                            eprintln!("[tinyxyz-run] RISK HALT: {reason}");
+                        }
                         println!(
                             "[tinyxyz-run] finished | mode={} strategy={} stats={}W-{}L stops={} pnl=${:+.2}",
                             st.mode, st.strategy, st.wins, st.losses, st.stops, st.realized_pnl_usd

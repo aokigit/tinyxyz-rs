@@ -516,6 +516,7 @@ impl Engine {
                     // 3. Check portfolio drawdown halt.
                     let open_count = self.venue.positions().len();
                     if let Some(reason) = risk.check_halt(open_count) {
+                        push_event(&mut recent_events, format!("RISK HALT: {reason}"));
                         warn!(reason = %reason, "daily drawdown halt triggered; stopping cleanly");
                         if let Some(j) = &mut journal {
                             let _ = j.write(&JournalRecord::RiskHalt {
