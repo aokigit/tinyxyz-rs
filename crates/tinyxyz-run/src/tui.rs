@@ -4,29 +4,43 @@
 //! `Pause`, `Resume`, `CancelAll`, and `Shutdown` commands over a bounded `mpsc` channel.
 //! Zero `Mutex`, zero `unsafe`, RAII terminal restoration on exit or panic.
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table};
 use ratatui::{Frame, Terminal};
-use std::io::{self, Stdout};
+use std::io::{self, IsTerminal, Stdout};
 use std::time::Duration;
 use tinyxyz::units::{complement_price, micro_to_shares, ppm_to_cents};
 use tinyxyz_engine::engine::EngineHandle;
 use tinyxyz_engine::types::{EngineStatus, WindowTelemetry};
+use tokio::sync::watch;
 
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
 
+/// Verifies both `stdin` and `stdout` are attached to an interactive TTY before starting feeds/venues.
+pub fn ensure_interactive_tty() -> Result<(), String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(
+            "tinyxyz-run tui requires an interactive terminal (avoid piping stdin/stdout)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 impl TerminalGuard {
     fn enter() -> Result<Self, String> {
+        ensure_interactive_tty()?;
         enable_raw_mode().map_err(|e| format!("enable_raw_mode failed: {e}"))?;
         let mut stdout = io::stdout();
         if let Err(e) = execute!(stdout, EnterAlternateScreen) {
@@ -36,6 +50,7 @@ impl TerminalGuard {
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend).map_err(|e| {
             let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
             format!("Terminal::new failed: {e}")
         })?;
         let _ = terminal.clear();
@@ -60,10 +75,15 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Runs the interactive TUI loop until the user presses `q` / `Ctrl+C` or the engine stops.
-pub async fn run_tui(handle: EngineHandle) -> Result<(), String> {
+/// Runs the non-blocking async TUI loop until `q` / `Ctrl+C` or the engine task finishes.
+pub async fn run_tui(
+    handle: EngineHandle,
+    mut engine_done_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
     let mut guard = TerminalGuard::enter()?;
     let mut selected_idx: usize = 0;
+    let mut events = EventStream::new();
+    let mut render_iv = tokio::time::interval(Duration::from_millis(100));
 
     loop {
         let snap = handle.status();
@@ -76,41 +96,50 @@ pub async fn run_tui(handle: EngineHandle) -> Result<(), String> {
             .draw(|f| render_frame(f, &snap, selected_idx))
             .map_err(|e| format!("tui draw failed: {e}"))?;
 
-        if snap.halted_reason.is_some() && !snap.running {
-            // Keep final screen visible briefly until user presses a key.
+        if *engine_done_rx.borrow() {
+            break;
         }
 
-        // Poll keyboard events non-blockingly at ~10 Hz (low CPU, snappy controls).
-        if event::poll(Duration::from_millis(100)).map_err(|e| format!("event poll: {e}"))?
-            && let Event::Key(key) = event::read().map_err(|e| format!("event read: {e}"))?
-            && key.kind == KeyEventKind::Press
-        {
-            match (key.code, key.modifiers) {
-                (KeyCode::Char('q'), _)
-                | (KeyCode::Char('c'), KeyModifiers::CONTROL)
-                | (KeyCode::Esc, _) => {
-                    let _ = handle.shutdown().await;
+        tokio::select! {
+            _ = render_iv.tick() => {}
+            res = engine_done_rx.changed() => {
+                if res.is_err() || *engine_done_rx.borrow() {
                     break;
                 }
-                (KeyCode::Char('p'), _) => {
-                    if snap.paused {
-                        let _ = handle.resume().await;
-                    } else {
-                        let _ = handle.pause().await;
+            }
+            maybe_ev = events.next() => {
+                let Some(ev_res) = maybe_ev else {
+                    let _ = handle.shutdown().await;
+                    break;
+                };
+                let ev = ev_res.map_err(|e| format!("event stream error: {e}"))?;
+                if let Event::Key(key) = ev
+                    && key.kind == KeyEventKind::Press
+                {
+                    match (key.code, key.modifiers) {
+                        (KeyCode::Char('q'), _)
+                        | (KeyCode::Char('c'), KeyModifiers::CONTROL)
+                        | (KeyCode::Esc, _) => {
+                            let _ = handle.shutdown().await;
+                            break;
+                        }
+                        (KeyCode::Char('p'), _) => {
+                            let _ = handle.toggle_pause().await;
+                        }
+                        (KeyCode::Char('x'), _) => {
+                            let _ = handle.cancel_all().await;
+                        }
+                        (KeyCode::Up | KeyCode::Char('k'), _) => {
+                            selected_idx = selected_idx.saturating_sub(1);
+                        }
+                        (KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab, _)
+                            if !snap.active_windows.is_empty() =>
+                        {
+                            selected_idx = (selected_idx + 1) % snap.active_windows.len();
+                        }
+                        _ => {}
                     }
                 }
-                (KeyCode::Char('x'), _) => {
-                    let _ = handle.cancel_all().await;
-                }
-                (KeyCode::Up | KeyCode::Char('k'), _) => {
-                    selected_idx = selected_idx.saturating_sub(1);
-                }
-                (KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab, _)
-                    if !snap.active_windows.is_empty() =>
-                {
-                    selected_idx = (selected_idx + 1) % snap.active_windows.len();
-                }
-                _ => {}
             }
         }
     }

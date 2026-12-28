@@ -63,6 +63,8 @@ pub enum EngineCommand {
     Pause,
     /// Resume normal strategy execution.
     Resume,
+    /// Atomically toggle pause state inside the single-owner engine loop.
+    TogglePause,
     /// Cancel all resting orders on the venue.
     CancelAll,
     /// Gracefully shut down the engine loop.
@@ -96,6 +98,10 @@ impl EngineHandle {
 
     pub async fn resume(&self) -> Result<(), String> {
         self.send(EngineCommand::Resume).await
+    }
+
+    pub async fn toggle_pause(&self) -> Result<(), String> {
+        self.send(EngineCommand::TogglePause).await
     }
 
     pub async fn cancel_all(&self) -> Result<(), String> {
@@ -278,12 +284,34 @@ impl Engine {
                         EngineCommand::Pause => {
                             paused = true;
                             push_event(&mut recent_events, "PAUSED entries (stop-losses active)".into());
+                            let mut cur = (*self.status.load_full()).clone();
+                            cur.paused = true;
+                            cur.recent_events = recent_events.iter().cloned().collect();
+                            self.status.store(Arc::new(cur));
                             warn!("engine paused via control handle (risk-reducing exits still active)");
                         }
                         EngineCommand::Resume => {
                             paused = false;
                             push_event(&mut recent_events, "RESUMED normal trading".into());
+                            let mut cur = (*self.status.load_full()).clone();
+                            cur.paused = false;
+                            cur.recent_events = recent_events.iter().cloned().collect();
+                            self.status.store(Arc::new(cur));
                             info!("engine resumed via control handle");
+                        }
+                        EngineCommand::TogglePause => {
+                            paused = !paused;
+                            let msg = if paused {
+                                "PAUSED entries (stop-losses active)"
+                            } else {
+                                "RESUMED normal trading"
+                            };
+                            push_event(&mut recent_events, msg.into());
+                            let mut cur = (*self.status.load_full()).clone();
+                            cur.paused = paused;
+                            cur.recent_events = recent_events.iter().cloned().collect();
+                            self.status.store(Arc::new(cur));
+                            info!(paused, "engine pause toggled via control handle");
                         }
                         EngineCommand::CancelAll => {
                             if let Err(e) = self.venue.cancel_all().await {

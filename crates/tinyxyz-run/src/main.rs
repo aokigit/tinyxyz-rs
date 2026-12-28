@@ -646,6 +646,12 @@ async fn main() {
             }
         }
         Command::Paper | Command::Live | Command::Tui => {
+            if cli.cmd == Command::Tui
+                && let Err(e) = tui::ensure_interactive_tty()
+            {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             let is_live = cli.cmd == Command::Live || (cli.cmd == Command::Tui && cli.tui_live);
             let env_cfg = EnvConfig::load();
             let client = match env_cfg.build_tiny_client() {
@@ -721,8 +727,14 @@ async fn main() {
             let engine = Engine::new(cfg, client, feeds, strategy, venue);
             if cli.cmd == Command::Tui {
                 let handle = engine.control_handle();
-                let engine_task = tokio::spawn(engine.run());
-                if let Err(e) = tui::run_tui(handle).await {
+                let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+                let engine_task = tokio::spawn(async move {
+                    let res = engine.run().await;
+                    let _ = done_tx.send(true);
+                    res
+                });
+                if let Err(e) = tui::run_tui(handle.clone(), done_rx).await {
+                    let _ = handle.shutdown().await;
                     eprintln!("tui error: {e}");
                 }
                 match engine_task.await {
