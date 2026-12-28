@@ -81,6 +81,7 @@ impl FeedConfig {
 pub struct PythTick {
     pub price: f64,
     pub ts_ms: u64,
+    pub drift_bps: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -126,6 +127,7 @@ pub fn parse_pyth_sse_line(line: &str) -> Option<PythTick> {
     Some(PythTick {
         price,
         ts_ms: ts_secs.saturating_mul(1_000),
+        drift_bps: 0.0,
     })
 }
 
@@ -163,12 +165,16 @@ pub fn compose_signal(
         (None, None) => return None,
     };
 
+    let drift_bps = fresh_bin
+        .map(|b| b.drift_bps)
+        .or_else(|| fresh_pyth.map(|p| p.drift_bps));
+
     Some(SignalTick {
         spot,
         spot_ts_ms,
         pyth_price: fresh_pyth.map(|p| p.price),
         binance_mid: fresh_bin.map(|b| b.mid),
-        binance_drift_bps: fresh_bin.map(|b| b.drift_bps),
+        binance_drift_bps: drift_bps,
     })
 }
 
@@ -190,6 +196,7 @@ fn spawn_pyth_task(
             .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_default();
+        let mut history: VecDeque<(u64, f64)> = VecDeque::with_capacity(64);
         loop {
             if let Ok(Ok(resp)) = tokio::time::timeout(
                 Duration::from_secs(15),
@@ -207,7 +214,17 @@ fn spawn_pyth_task(
                     while let Some(pos) = buf.find('\n') {
                         let line = buf[..pos].trim().to_string();
                         buf.drain(..=pos);
-                        if let Some(tick) = parse_pyth_sse_line(&line) {
+                        if let Some(mut tick) = parse_pyth_sse_line(&line) {
+                            history.push_back((tick.ts_ms, tick.price));
+                            while history.front().is_some_and(|(old_t, _)| {
+                                tick.ts_ms.saturating_sub(*old_t) > 10_000
+                            }) {
+                                history.pop_front();
+                            }
+                            tick.drift_bps = history
+                                .front()
+                                .map(|(_, old_p)| ((tick.price - *old_p) / *old_p) * 10_000.0)
+                                .unwrap_or(0.0);
                             let _ = tx.send(Some(tick));
                         }
                     }
@@ -449,6 +466,7 @@ mod tests {
         let pyth = Some(PythTick {
             price: 50_000.0,
             ts_ms: 99_000,
+            drift_bps: 0.5,
         });
         let bin = Some(BinanceTick {
             mid: 50_010.0,
@@ -465,6 +483,7 @@ mod tests {
         let stale_pyth = Some(PythTick {
             price: 49_000.0,
             ts_ms: 80_000,
+            drift_bps: 0.0,
         });
         let fallback = compose_signal(stale_pyth, bin, now, 5_000).expect("fallback");
         assert_eq!(fallback.spot, 50_010.0);

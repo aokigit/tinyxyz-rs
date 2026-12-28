@@ -42,9 +42,10 @@ pub async fn run_replay(
     let mut spots_by_market: HashMap<String, f64> = HashMap::new();
     let mut journal_records: Vec<JournalRecord> = Vec::new();
 
+    let min_sigma = strategy.min_sigma_per_sqrt_sec();
     for t in ticks {
         vols.entry(t.asset.clone())
-            .or_default()
+            .or_insert_with(|| RangeVol::with_bounds(min_sigma, crate::vol::DEFAULT_MAX_SIGMA))
             .update(t.signal.spot, t.signal.spot_ts_ms);
 
         let w = MarketWindow {
@@ -97,7 +98,7 @@ pub async fn run_replay(
         };
         let sigma = vols
             .get(&t.asset)
-            .map_or(crate::vol::DEFAULT_MIN_SIGMA, RangeVol::sigma_per_sqrt_sec);
+            .map_or(min_sigma, RangeVol::sigma_per_sqrt_sec);
         let view = MarketView {
             now_ms: t.ts_ms,
             window: &w,

@@ -43,6 +43,12 @@ pub trait Strategy: Send {
         false
     }
 
+    /// Volatility floor (`sigma / sqrt(sec)`) used for [`crate::vol::RangeVol`] calibration.
+    /// Defaults to `0.000100` (15m crypto); short-horizon 2m strategies override lower (e.g. `0.000030`).
+    fn min_sigma_per_sqrt_sec(&self) -> f64 {
+        crate::vol::DEFAULT_MIN_SIGMA
+    }
+
     /// Evaluates a single market snapshot and returns zero or more trading intents.
     fn on_tick(&mut self, view: &MarketView<'_>) -> Vec<OrderIntent>;
 

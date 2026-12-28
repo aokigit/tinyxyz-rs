@@ -48,6 +48,10 @@ impl Strategy for Underdog2m {
         "underdog-2m"
     }
 
+    fn min_sigma_per_sqrt_sec(&self) -> f64 {
+        0.000030
+    }
+
     fn on_tick(&mut self, view: &MarketView<'_>) -> Vec<OrderIntent> {
         let mut intents = Vec::new();
         if view.has_traded || view.position.is_some() {
@@ -73,15 +77,17 @@ impl Strategy for Underdog2m {
             if fair_prob >= 0.48 {
                 continue;
             }
-            // Require short-horizon drift turning back toward the underdog side.
-            if let Some(drift) = view.signal.binance_drift_bps {
-                let reverting = match outcome {
-                    Outcome::Yes => drift > 0.5,
-                    Outcome::No => drift < -0.5,
-                };
-                if !reverting {
-                    continue;
-                }
+            // Require short-horizon reversion drift turning back toward the underdog side.
+            // Never bypass the drift gate if feed drift is unavailable.
+            let Some(drift) = view.signal.binance_drift_bps else {
+                return intents;
+            };
+            let reverting = match outcome {
+                Outcome::Yes => drift > 0.8,
+                Outcome::No => drift < -0.8,
+            };
+            if !reverting {
+                continue;
             }
             let Some(ask_ppm) = view.book.best_ask_for(outcome) else {
                 continue;
@@ -118,5 +124,65 @@ impl Strategy for Underdog2m {
             break;
         }
         intents
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{AssetId, BookTop, MarketWindow, SignalTick};
+    use tinyxyz::fees::FeeTerms;
+
+    #[test]
+    fn underdog_blocks_missing_drift_and_uses_2m_sigma_floor() {
+        let mut strat = Underdog2m::new(Underdog2mConfig::default());
+        assert_eq!(strat.min_sigma_per_sqrt_sec(), 0.000030);
+
+        let window = MarketWindow {
+            market_id: "0x1".into(),
+            slug: "btc-2m-test".into(),
+            asset: AssetId::Btc,
+            window_start_ms: 0,
+            close_ms: 120_000,
+            strike: Some(50_000.0),
+            tick_size: 1_000,
+            fee_terms: FeeTerms {
+                fee_rate_bps: 350,
+                fee_exponent: 1,
+            },
+        };
+        let no_drift_sig = SignalTick {
+            spot: 49_996.0,
+            spot_ts_ms: 90_000,
+            pyth_price: Some(49_996.0),
+            binance_mid: None,
+            binance_drift_bps: None,
+        };
+        let view = MarketView {
+            now_ms: 90_000,
+            window: &window,
+            book: BookTop {
+                best_yes_bid: Some(230_000),
+                best_yes_ask: Some(250_000),
+            },
+            signal: &no_drift_sig,
+            sigma_per_sqrt_sec: 0.000030,
+            position: None,
+            has_traded: false,
+        };
+        assert!(
+            strat.on_tick(&view).is_empty(),
+            "must block when drift is None"
+        );
+
+        let rev_sig = SignalTick {
+            binance_drift_bps: Some(1.2),
+            ..no_drift_sig
+        };
+        let view_ok = MarketView {
+            signal: &rev_sig,
+            ..view
+        };
+        assert_eq!(strat.on_tick(&view_ok).len(), 1);
     }
 }

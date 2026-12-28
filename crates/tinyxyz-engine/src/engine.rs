@@ -202,8 +202,10 @@ impl Engine {
         let market_stream = MarketStreamHandle::spawn(Vec::new());
         let mut registry = MarketRegistry::new(self.cfg.filters.clone());
         let mut vols: HashMap<AssetId, RangeVol> = HashMap::new();
+        let min_sigma = self.strategy.min_sigma_per_sqrt_sec();
         for f in &self.cfg.filters {
-            vols.entry(f.asset.clone()).or_default();
+            vols.entry(f.asset.clone())
+                .or_insert_with(|| RangeVol::with_bounds(min_sigma, crate::vol::DEFAULT_MAX_SIGMA));
         }
         let mut traded_markets: HashSet<String> = HashSet::new();
 
@@ -317,7 +319,7 @@ impl Engine {
                         let sig_opt = self.feeds.get(&w.asset).and_then(|f| f.latest(now_ms));
                         let sigma = vols
                             .get(&w.asset)
-                            .map_or(crate::vol::DEFAULT_MIN_SIGMA, RangeVol::sigma_per_sqrt_sec);
+                            .map_or(min_sigma, RangeVol::sigma_per_sqrt_sec);
                         let feed_s = match sig_opt {
                             Some(s) => {
                                 let p = s.pyth_price.map(|v| format!("${v:.2}")).unwrap_or_else(|| "off".into());
@@ -352,7 +354,11 @@ impl Engine {
                     let mut latest_signals = HashMap::new();
                     for (asset, feed) in &self.feeds {
                         if let Some(sig) = feed.latest(now_ms) {
-                            vols.entry(asset.clone()).or_default().update(sig.spot, sig.spot_ts_ms);
+                            vols.entry(asset.clone())
+                                .or_insert_with(|| {
+                                    RangeVol::with_bounds(min_sigma, crate::vol::DEFAULT_MAX_SIGMA)
+                                })
+                                .update(sig.spot, sig.spot_ts_ms);
                             latest_signals.insert(asset.clone(), sig);
                         }
                     }
@@ -476,7 +482,7 @@ impl Engine {
                         }
                         let sigma = vols
                             .get(&w.asset)
-                            .map_or(crate::vol::DEFAULT_MIN_SIGMA, RangeVol::sigma_per_sqrt_sec);
+                            .map_or(min_sigma, RangeVol::sigma_per_sqrt_sec);
                         let view = MarketView {
                             now_ms,
                             window: w,
