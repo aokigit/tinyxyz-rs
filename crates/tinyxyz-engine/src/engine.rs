@@ -2,7 +2,7 @@
 //! portfolio risk guard, execution venue, JSONL journal, and `ArcSwap` status snapshots.
 
 use arc_swap::ArcSwap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +21,9 @@ use crate::paper::PaperVenue;
 use crate::recorder::{RecordedTick, TickRecorder};
 use crate::risk::{PortfolioRiskGuard, RiskConfig, RiskDecision};
 use crate::strategy::{MarketView, Strategy};
-use crate::types::{AssetId, BookTop, EngineStatus, ExecutionEvent, OrderIntent};
+use crate::types::{
+    AssetId, BookLevelView, BookTop, EngineStatus, ExecutionEvent, OrderIntent, WindowTelemetry,
+};
 use crate::venue::ExecutionVenue;
 use crate::vol::{RangeVol, digital_yes_prob};
 
@@ -199,7 +201,10 @@ impl Engine {
             None => None,
         };
 
-        let market_stream = MarketStreamHandle::spawn(Vec::new());
+        let market_stream = MarketStreamHandle::spawn_with_url(
+            self.client.endpoints().market_ws_url.clone(),
+            Vec::new(),
+        );
         let mut registry = MarketRegistry::new(self.cfg.filters.clone());
         let mut vols: HashMap<AssetId, RangeVol> = HashMap::new();
         let min_sigma = self.strategy.min_sigma_per_sqrt_sec();
@@ -213,6 +218,25 @@ impl Engine {
         let mut losses: u32 = 0;
         let mut stops: u32 = 0;
         let mut paused = false;
+        let mut recent_events: VecDeque<String> = VecDeque::with_capacity(64);
+        let mut pnl_history: VecDeque<f64> = VecDeque::with_capacity(128);
+        pnl_history.push_back(0.0);
+        let push_event = |buf: &mut VecDeque<String>, msg: String| {
+            if buf.len() >= 50 {
+                buf.pop_front();
+            }
+            buf.push_back(msg);
+        };
+        push_event(
+            &mut recent_events,
+            format!(
+                "INIT strategy={} mode={} offset={}ms rtt={}ms",
+                self.strategy.name(),
+                self.venue.mode_name(),
+                sync.offset_ms,
+                sync.rtt_ms
+            ),
+        );
 
         let init_refresh = registry
             .refresh(&self.client, &market_stream, self.client.now_ms())
@@ -253,20 +277,25 @@ impl Engine {
                     match cmd {
                         EngineCommand::Pause => {
                             paused = true;
+                            push_event(&mut recent_events, "PAUSED entries (stop-losses active)".into());
                             warn!("engine paused via control handle (risk-reducing exits still active)");
                         }
                         EngineCommand::Resume => {
                             paused = false;
+                            push_event(&mut recent_events, "RESUMED normal trading".into());
                             info!("engine resumed via control handle");
                         }
                         EngineCommand::CancelAll => {
                             if let Err(e) = self.venue.cancel_all().await {
+                                push_event(&mut recent_events, format!("CANCEL_ALL ERROR: {e}"));
                                 error!(error = %e, "cancel_all command failed");
                             } else {
+                                push_event(&mut recent_events, "CANCEL_ALL executed".into());
                                 info!("cancel_all command executed");
                             }
                         }
                         EngineCommand::Shutdown => {
+                            push_event(&mut recent_events, "SHUTDOWN requested".into());
                             info!("shutdown command received; exiting cleanly");
                             break;
                         }
@@ -395,6 +424,13 @@ impl Engine {
                                 if self.venue.mode_name() != "live" {
                                     risk.record_realized_pnl(*net_pnl_usd);
                                 }
+                                push_event(
+                                    &mut recent_events,
+                                    format!(
+                                        "STOP-FILLED {slug} @ {}c | net=${net_pnl_usd:+.2}",
+                                        ppm_to_cents(*exit_price_ppm)
+                                    ),
+                                );
                                 info!(
                                     slug = %slug,
                                     exit_c = %ppm_to_cents(*exit_price_ppm),
@@ -409,6 +445,13 @@ impl Engine {
                                 if self.venue.mode_name() != "live" {
                                     risk.record_realized_pnl(*net_pnl_usd);
                                 }
+                                push_event(
+                                    &mut recent_events,
+                                    format!(
+                                        "SETTLE {slug} {outcome:?} {} | net=${net_pnl_usd:+.2}",
+                                        if *won { "WON" } else { "LOST" }
+                                    ),
+                                );
                                 info!(
                                     slug = %slug,
                                     outcome = ?outcome,
@@ -420,6 +463,13 @@ impl Engine {
                                 );
                             }
                             ExecutionEvent::Filled { slug, outcome, price_ppm, cost_usd, .. } => {
+                                push_event(
+                                    &mut recent_events,
+                                    format!(
+                                        "FILLED {slug} {outcome:?} @ {}c | cost=${cost_usd:.2}",
+                                        ppm_to_cents(*price_ppm)
+                                    ),
+                                );
                                 info!(
                                     slug = %slug,
                                     outcome = ?outcome,
@@ -511,6 +561,14 @@ impl Engine {
                         match &intent {
                             OrderIntent::Enter { outcome, limit_price_ppm, reason, .. } => {
                                 traded_markets.insert(mid.clone());
+                                push_event(
+                                    &mut recent_events,
+                                    format!(
+                                        "SIGNAL {} BUY {outcome:?} @ {}c | {reason}",
+                                        w.slug,
+                                        ppm_to_cents(*limit_price_ppm)
+                                    ),
+                                );
                                 info!(
                                     slug = %w.slug,
                                     outcome = ?outcome,
@@ -529,6 +587,14 @@ impl Engine {
                             }
                             OrderIntent::ExitReduceOnly { outcome, limit_price_ppm, reason, .. } => {
                                 self.venue.mark_stop_sent(&mid);
+                                push_event(
+                                    &mut recent_events,
+                                    format!(
+                                        "STOP {} SELL {outcome:?} @ {}c | {reason}",
+                                        w.slug,
+                                        ppm_to_cents(*limit_price_ppm)
+                                    ),
+                                );
                                 warn!(
                                     slug = %w.slug,
                                     outcome = ?outcome,
@@ -540,25 +606,106 @@ impl Engine {
                             _ => {}
                         }
                         if let Err(e) = self.venue.submit(&intent, &w, book).await {
+                            push_event(&mut recent_events, format!("SUBMIT ERR {}: {e}", w.slug));
                             error!(slug = %w.slug, error = %e, "order submission failed");
                         }
                     }
 
-                    // 6. Publish wait-free status snapshot.
+                    // 6. Publish wait-free rich telemetry snapshot (runs at 4Hz off strategy hot path).
+                    let cur_pnl = risk.realized_pnl_usd();
+                    if pnl_history
+                        .back()
+                        .is_none_or(|last| (last - cur_pnl).abs() > 1e-6)
+                    {
+                        if pnl_history.len() >= 120 {
+                            pnl_history.pop_front();
+                        }
+                        pnl_history.push_back(cur_pnl);
+                    }
+                    let mut active_windows: Vec<WindowTelemetry> = registry
+                        .windows()
+                        .values()
+                        .filter(|w| now_ms >= w.window_start_ms && now_ms < w.close_ms)
+                        .map(|w| {
+                            let tau = ((w.close_ms - now_ms) as f64) / 1_000.0;
+                            let ob = books.get(&w.market_id);
+                            let sig_opt = latest_signals.get(&w.asset).copied();
+                            let sigma = vols
+                                .get(&w.asset)
+                                .map_or(min_sigma, RangeVol::sigma_per_sqrt_sec);
+                            let (fair_yes_pct, d2) = match (sig_opt, w.strike) {
+                                (Some(s), Some(k)) => {
+                                    let (py, d) = digital_yes_prob(s.spot, k, sigma, tau);
+                                    (Some(py * 100.0), Some(d))
+                                }
+                                _ => (None, None),
+                            };
+                            let top_bids = ob
+                                .map(|b| {
+                                    b.bids
+                                        .iter()
+                                        .rev()
+                                        .take(5)
+                                        .map(|(_, lvl)| BookLevelView {
+                                            price_ppm: lvl.price,
+                                            size_micro: lvl.size,
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let top_asks = ob
+                                .map(|b| {
+                                    b.asks
+                                        .iter()
+                                        .take(5)
+                                        .map(|(_, lvl)| BookLevelView {
+                                            price_ppm: lvl.price,
+                                            size_micro: lvl.size,
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            WindowTelemetry {
+                                market_id: w.market_id.clone(),
+                                slug: w.slug.clone(),
+                                asset: w.asset.clone(),
+                                tau_secs: tau,
+                                strike: w.strike,
+                                spot: sig_opt.map(|s| s.spot),
+                                pyth_price: sig_opt.and_then(|s| s.pyth_price),
+                                binance_drift_bps: sig_opt.and_then(|s| s.binance_drift_bps),
+                                sigma,
+                                d2,
+                                fair_yes_pct,
+                                best_yes_bid: ob.and_then(|b| b.best_bid()),
+                                best_yes_ask: ob.and_then(|b| b.best_ask()),
+                                top_bids,
+                                top_asks,
+                            }
+                        })
+                        .collect();
+                    active_windows.sort_by(|a, b| a.slug.cmp(&b.slug));
+                    let mut positions: Vec<_> = self.venue.positions().values().cloned().collect();
+                    positions.sort_by(|a, b| a.slug.cmp(&b.slug));
+
                     self.status.store(Arc::new(EngineStatus {
                         running: true,
                         paused,
                         mode: self.venue.mode_name().to_string(),
                         strategy: self.strategy.name().to_string(),
                         equity_usd: last_equity,
-                        realized_pnl_usd: risk.realized_pnl_usd(),
+                        realized_pnl_usd: cur_pnl,
                         wins,
                         losses,
                         stops,
-                        open_positions: self.venue.positions().len(),
+                        open_positions: positions.len(),
                         tracked_markets: registry.len(),
                         last_tick_ms: now_ms,
                         halted_reason: risk.halted_reason().map(ToString::to_string),
+                        active_windows,
+                        positions,
+                        recent_events: recent_events.iter().cloned().collect(),
+                        pnl_history: pnl_history.iter().copied().collect(),
                     }));
                 }
             }
@@ -581,6 +728,10 @@ impl Engine {
             tracked_markets: registry.len(),
             last_tick_ms: self.client.now_ms(),
             halted_reason: risk.halted_reason().map(ToString::to_string),
+            active_windows: Vec::new(),
+            positions: self.venue.positions().values().cloned().collect(),
+            recent_events: recent_events.into_iter().collect(),
+            pnl_history: pnl_history.into_iter().collect(),
         };
         self.status.store(Arc::new(final_status.clone()));
         Ok(final_status)

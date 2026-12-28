@@ -17,8 +17,8 @@ pub use crate::replay::{ReplayReport, run_replay, sweep_favorite_15m};
 pub use crate::risk::{PortfolioRiskGuard, RiskConfig, RiskDecision};
 pub use crate::strategy::{MarketView, Strategy};
 pub use crate::types::{
-    AssetId, BookTop, EngineStatus, ExecutionEvent, MarketWindow, OrderIntent, PositionSnapshot,
-    QuoteLeg, SignalTick,
+    AssetId, BookLevelView, BookTop, EngineStatus, ExecutionEvent, MarketWindow, OrderIntent,
+    PositionSnapshot, QuoteLeg, SignalTick, WindowTelemetry,
 };
 pub use crate::venue::ExecutionVenue;
 pub use crate::vol::{RangeVol, compute_shares_micro, digital_yes_prob, norm_cdf, snap_down};

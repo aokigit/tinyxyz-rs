@@ -208,7 +208,34 @@ pub enum ExecutionEvent {
     },
 }
 
-/// Lock-free status snapshot published via `ArcSwap` for telemetry or MCP inspection.
+/// Single aggregated price level for L2 order book telemetry.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BookLevelView {
+    pub price_ppm: u32,
+    pub size_micro: u64,
+}
+
+/// Live per-window market telemetry snapshot for UIs and external supervisors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowTelemetry {
+    pub market_id: String,
+    pub slug: String,
+    pub asset: AssetId,
+    pub tau_secs: f64,
+    pub strike: Option<f64>,
+    pub spot: Option<f64>,
+    pub pyth_price: Option<f64>,
+    pub binance_drift_bps: Option<f64>,
+    pub sigma: f64,
+    pub d2: Option<f64>,
+    pub fair_yes_pct: Option<f64>,
+    pub best_yes_bid: Option<u32>,
+    pub best_yes_ask: Option<u32>,
+    pub top_bids: Vec<BookLevelView>,
+    pub top_asks: Vec<BookLevelView>,
+}
+
+/// Lock-free status snapshot published via `ArcSwap` for telemetry, TUI, or MCP inspection.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub running: bool,
@@ -224,4 +251,12 @@ pub struct EngineStatus {
     pub tracked_markets: usize,
     pub last_tick_ms: u64,
     pub halted_reason: Option<String>,
+    #[serde(default)]
+    pub active_windows: Vec<WindowTelemetry>,
+    #[serde(default)]
+    pub positions: Vec<PositionSnapshot>,
+    #[serde(default)]
+    pub recent_events: Vec<String>,
+    #[serde(default)]
+    pub pnl_history: Vec<f64>,
 }
