@@ -147,26 +147,57 @@ async fn run_market_actor(
         ready.clear();
         ready_pub.store(Arc::new(ready.clone()));
 
-        let ws_stream = match connect_async(ws_url.as_str()).await {
-            Ok((ws, _)) => {
-                attempt = 0;
-                ws
-            }
-            Err(e) => {
-                let _ = events_tx.send(MarketEvent::Error(format!("ws connect failed: {e}")));
-                let wait = Duration::from_millis((500_u64 * (1_u64 << attempt.min(5))).min(15_000));
-                attempt = attempt.saturating_add(1);
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => continue 'reconnect,
-                    cmd = cmd_rx.recv() => {
-                        if matches!(cmd, None | Some(MarketCmd::Stop)) {
-                            return;
+        let ws_stream =
+            match tokio::time::timeout(Duration::from_secs(15), connect_async(ws_url.as_str()))
+                .await
+            {
+                Ok(Ok((ws, _))) => {
+                    attempt = 0;
+                    ws
+                }
+                Ok(Err(e)) => {
+                    let _ = events_tx.send(MarketEvent::Error(format!("ws connect failed: {e}")));
+                    let wait =
+                        Duration::from_millis((500_u64 * (1_u64 << attempt.min(5))).min(15_000));
+                    attempt = attempt.saturating_add(1);
+                    let sleep = tokio::time::sleep(wait);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            () = &mut sleep => continue 'reconnect,
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    None | Some(MarketCmd::Stop) => return,
+                                    Some(MarketCmd::Subscribe(ids)) => {
+                                        for id in ids {
+                                            let lower = id.to_ascii_lowercase();
+                                            if markets.len() < MAX_MARKETS_PER_CONNECTION {
+                                                markets.insert(lower);
+                                            }
+                                        }
+                                    }
+                                    Some(MarketCmd::Unsubscribe(ids)) => {
+                                        for id in ids {
+                                            let lower = id.to_ascii_lowercase();
+                                            markets.remove(&lower);
+                                            books.remove(&lower);
+                                        }
+                                        books_pub.store(Arc::new(books.clone()));
+                                    }
+                                }
+                            }
                         }
-                        continue 'reconnect;
                     }
                 }
-            }
-        };
+                Err(_) => {
+                    let _ = events_tx.send(MarketEvent::Error("ws connect timeout".to_string()));
+                    let wait =
+                        Duration::from_millis((500_u64 * (1_u64 << attempt.min(5))).min(15_000));
+                    attempt = attempt.saturating_add(1);
+                    tokio::time::sleep(wait).await;
+                    continue 'reconnect;
+                }
+            };
 
         let (mut sink, mut stream) = ws_stream.split();
         if !markets.is_empty() {
@@ -177,9 +208,21 @@ async fn run_market_actor(
         }
 
         let mut last_seq: u64 = 0;
+        let mut last_rx = tokio::time::Instant::now();
+        let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+        ping_iv.reset();
 
         loop {
             tokio::select! {
+                _ = ping_iv.tick() => {
+                    if last_rx.elapsed() >= Duration::from_secs(45) {
+                        let _ = events_tx.send(MarketEvent::Error("ws idle timeout; reconnecting".to_string()));
+                        break;
+                    }
+                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         None | Some(MarketCmd::Stop) => {
@@ -219,12 +262,14 @@ async fn run_market_actor(
                     }
                 }
                 msg = stream.next() => {
+                    last_rx = tokio::time::Instant::now();
                     let text = match msg {
                         Some(Ok(Message::Text(t))) => t.to_string(),
                         Some(Ok(Message::Ping(p))) => {
                             let _ = sink.send(Message::Pong(p)).await;
                             continue;
                         }
+                        Some(Ok(Message::Pong(_))) => continue,
                         Some(Ok(Message::Close(_))) | None => break,
                         Some(Err(e)) => {
                             let _ = events_tx.send(MarketEvent::Error(format!("ws read error: {e}")));

@@ -100,29 +100,42 @@ async fn run_user_actor(
     let mut attempt: u32 = 0;
 
     'reconnect: loop {
-        let ws_stream = match connect_async(ws_url.as_str()).await {
-            Ok((ws, _)) => {
-                attempt = 0;
-                ws
-            }
-            Err(e) => {
-                let _ = events_tx.send(UserStreamEvent::Error(format!(
-                    "user ws connect failed: {e}"
-                )));
-                let wait =
-                    Duration::from_millis((1_000_u64 * (1_u64 << attempt.min(4))).min(15_000));
-                attempt = attempt.saturating_add(1);
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => continue 'reconnect,
-                    cmd = cmd_rx.recv() => {
-                        if matches!(cmd, None | Some(UserCmd::Stop)) {
-                            return;
+        let ws_stream =
+            match tokio::time::timeout(Duration::from_secs(15), connect_async(ws_url.as_str()))
+                .await
+            {
+                Ok(Ok((ws, _))) => {
+                    attempt = 0;
+                    ws
+                }
+                Ok(Err(e)) => {
+                    let _ = events_tx.send(UserStreamEvent::Error(format!(
+                        "user ws connect failed: {e}"
+                    )));
+                    let wait =
+                        Duration::from_millis((1_000_u64 * (1_u64 << attempt.min(4))).min(15_000));
+                    attempt = attempt.saturating_add(1);
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => continue 'reconnect,
+                        cmd = cmd_rx.recv() => {
+                            if matches!(cmd, None | Some(UserCmd::Stop)) {
+                                return;
+                            }
+                            continue 'reconnect;
                         }
-                        continue 'reconnect;
                     }
                 }
-            }
-        };
+                Err(_) => {
+                    let _ = events_tx.send(UserStreamEvent::Error(
+                        "user ws connect timeout".to_string(),
+                    ));
+                    let wait =
+                        Duration::from_millis((1_000_u64 * (1_u64 << attempt.min(4))).min(15_000));
+                    attempt = attempt.saturating_add(1);
+                    tokio::time::sleep(wait).await;
+                    continue 'reconnect;
+                }
+            };
 
         let (mut sink, mut stream) = ws_stream.split();
         let Ok(auth_msg) = user_auth_message(&creds, client.now_seconds()) else {
@@ -133,9 +146,21 @@ async fn run_user_actor(
         let _ = sink.send(Message::Text("PING".into())).await;
 
         let mut live = false;
+        let mut last_rx = tokio::time::Instant::now();
+        let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+        ping_iv.reset();
 
         loop {
             tokio::select! {
+                _ = ping_iv.tick() => {
+                    if last_rx.elapsed() >= Duration::from_secs(45) {
+                        let _ = events_tx.send(UserStreamEvent::Error("user ws idle timeout; reconnecting".to_string()));
+                        break;
+                    }
+                    if sink.send(Message::Text("PING".into())).await.is_err() {
+                        break;
+                    }
+                }
                 cmd = cmd_rx.recv() => {
                     if matches!(cmd, None | Some(UserCmd::Stop)) {
                         let _ = sink.close().await;
@@ -143,6 +168,7 @@ async fn run_user_actor(
                     }
                 }
                 msg = stream.next() => {
+                    last_rx = tokio::time::Instant::now();
                     let text = match msg {
                         Some(Ok(Message::Text(t))) => t.to_string(),
                         Some(Ok(Message::Ping(p))) => {
