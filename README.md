@@ -154,7 +154,8 @@ chmod 600 ~/.config/tinyxyz/.env
 
 To target a specific file, pass `"args": ["--env-file", "~/.config/tinyxyz/trading.env"]`.
 
-### Option B: Secret Manager Injection (1Password CLI / Doppler)
+<details>
+<summary><strong>Option B: Secret Manager Injection (1Password CLI / Doppler)</strong></summary>
 
 Injects credentials directly into process memory with zero secrets on disk:
 
@@ -169,7 +170,12 @@ Injects credentials directly into process memory with zero secrets on disk:
 }
 ```
 
-### Option C: VS Code Native Password Prompts (`mcp.json`)
+</details>
+
+<details>
+<summary><strong>Option C: VS Code Native Password Prompts</strong></summary>
+
+Prompts for credentials at startup using `mcp.json` inputs instead of a `.env` file:
 
 ```json
 {
@@ -190,6 +196,8 @@ Injects credentials directly into process memory with zero secrets on disk:
   }
 }
 ```
+
+</details>
 
 > [!IMPORTANT]
 > Trading tools (`place_order`, `cancel_order`, `cancel_market`, `cancel_all`) stay **disabled** unless `TINY_ALLOW_TRADING=1`, `TINY_SIGNER_KEY`, and `TINY_WALLET` are set. Every order is capped at `TINY_MAX_ORDER_USD` (default `$2.00`) and returns a preview unless called with `confirm: true`.
