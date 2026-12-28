@@ -2,6 +2,17 @@
 
 All notable changes to `tinyxyz-rs` will be documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **Interactive Lock-Free Terminal UI (`tinyxyz-run tui`):** Built a Ratatui + Crossterm (`event-stream`) terminal dashboard with live L2 YES order book ladder, active windows table, open positions, tail-windowed PnL sparkline, live events pane, and `[p]` pause/resume, `[x]` cancel-all, `[↑/↓/Tab]` market selection, and `[q]` quit hotkeys — strictly isolated to `tinyxyz-run` with zero `Mutex`/`RwLock` and `#![forbid(unsafe_code)]`.
+- **Rich Wait-Free `EngineStatus` Telemetry (`tinyxyz-engine`):** Extended `ArcSwap<EngineStatus>` snapshots with `active_windows` (top-5 L2 YES bids/asks, spot, strike, time remaining), `positions`, `recent_events`, and `pnl_history`.
+- **Atomic Pause Toggle:** Added `EngineCommand::TogglePause` and `EngineHandle::toggle_pause()` with immediate `ArcSwap` status republish so rapid `[p]` presses never race stale snapshots.
+
+### Fixed
+- **Custom Market WS URL Routing:** `Engine::run()` now passes `client.endpoints().market_ws_url` to `MarketStreamHandle::spawn_with_url`.
+- **TUI Lifecycle & Resilience:** Added fail-fast TTY verification before spawning feeds/venues, async `EventStream` input handling (no blocking syscalls on Tokio worker threads), `watch`-based engine lifecycle coordination for guaranteed shutdown and terminal restoration on error/panic/halt, risk-halt reason reporting on exit, and tail-windowed sparkline rendering to match terminal width.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
