@@ -12,7 +12,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tinyxyz::units::{cents_to_ppm, dollars_to_micro, micro_to_dollars, ppm_to_cents};
 use tinyxyz_engine::catalog::MarketFilter;
 use tinyxyz_engine::engine::{Engine, EngineConfig};
@@ -43,6 +43,7 @@ enum Command {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileConfig {
     preset: Option<String>,
     assets: Option<Vec<String>>,
@@ -60,8 +61,9 @@ struct FileConfig {
 }
 
 const STARTER_TOML: &str = r#"# tinyxyz-run declarative strategy configuration
-# Run with: tinyxyz-run paper --config tiny.toml
-# Or live:  tinyxyz-run live  --config tiny.toml
+# Auto-loaded when present in the current directory (CLI flags override; pass --no-config to ignore).
+# Run with: tinyxyz-run tui   (paper by default; pass --live for real orders)
+# Or headless: tinyxyz-run paper  /  tinyxyz-run live
 
 preset = "favorite-15m"
 assets = ["btc", "eth"]
@@ -89,6 +91,7 @@ enum Preset {
 struct Cli {
     cmd: Command,
     tui_live: bool,
+    config_source: String,
     preset: Preset,
     assets: Vec<AssetId>,
     stake_micro: u64,
@@ -121,7 +124,8 @@ fn print_help() {
          \x20 sweep   Sweep max-price x stop-bid grid over recorded JSONL ticks\n\
          \x20 stats   Print win-rate, avg entry, PnL & max drawdown from a JSONL journal\n\
          \nFLAGS:\n\
-         \x20 --config <tiny.toml>                 Load defaults from a TOML config (CLI flags override)\n\
+         \x20 --config <tiny.toml>                 Load defaults from a TOML config (auto-loads ./tiny.toml if present; CLI flags override)\n\
+         \x20 --no-config                          Ignore ./tiny.toml even if present in the current directory\n\
          \x20 --live                               Enable live execution inside `tui` mode (default: paper)\n\
          \x20 --preset <favorite-15m|underdog-2m>  Strategy preset (default: favorite-15m)\n\
          \x20 --assets <csv>                       Assets to trade (default: btc; e.g. btc,eth)\n\
@@ -150,6 +154,13 @@ impl Cli {
             print_help();
             std::process::exit(0);
         }
+        Self::parse_from(&args, Some(Path::new("tiny.toml")))
+    }
+
+    fn parse_from(args: &[String], auto_config: Option<&Path>) -> Result<Self, String> {
+        if args.is_empty() {
+            return Err("missing subcommand (run --help)".to_string());
+        }
         let cmd = match args[0].as_str() {
             "init" => Command::Init,
             "doctor" => Command::Doctor,
@@ -164,6 +175,7 @@ impl Cli {
         let mut cli = Self {
             cmd,
             tui_live: false,
+            config_source: "defaults".to_string(),
             preset: Preset::Favorite15m,
             assets: vec![AssetId::Btc],
             stake_micro: 2_000_000,
@@ -183,17 +195,48 @@ impl Cli {
             stop_grid: vec![38, 42, 46],
         };
 
-        // Pre-scan for `--config <path>` so TOML values act as base defaults overridden by CLI flags.
+        // Pre-scan for `--config <path>` / `--no-config` so TOML values act as base defaults
+        // overridden by any explicit CLI flags. Auto-loads `./tiny.toml` when present.
+        let mut explicit_config: Option<String> = None;
+        let mut no_config = false;
         let mut scan = 1;
         while scan < args.len() {
-            if args[scan] == "--config" {
-                let p = args.get(scan + 1).ok_or("--config requires a path")?;
-                let raw = fs::read_to_string(p).map_err(|e| format!("read {p}: {e}"))?;
-                let fc: FileConfig = toml::from_str(&raw).map_err(|e| format!("parse {p}: {e}"))?;
-                cli.apply_file_config(fc)?;
-                break;
+            match args[scan].as_str() {
+                "--config" => {
+                    let p = args.get(scan + 1).ok_or("--config requires a path")?;
+                    explicit_config = Some(p.clone());
+                    scan += 2;
+                    continue;
+                }
+                "--no-config" => {
+                    no_config = true;
+                }
+                _ => {}
             }
             scan += 1;
+        }
+
+        if explicit_config.is_some() && no_config {
+            return Err("--config and --no-config cannot be used together".to_string());
+        }
+
+        if let Some(p) = explicit_config {
+            let raw = fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))?;
+            let fc: FileConfig = toml::from_str(&raw).map_err(|e| format!("parse {p}: {e}"))?;
+            cli.apply_file_config(fc)?;
+            cli.config_source = p;
+        } else if no_config {
+            cli.config_source = "defaults (--no-config)".to_string();
+        } else if cmd != Command::Init
+            && let Some(default_path) = auto_config
+            && default_path.is_file()
+        {
+            let raw = fs::read_to_string(default_path)
+                .map_err(|e| format!("read {}: {e}", default_path.display()))?;
+            let fc: FileConfig = toml::from_str(&raw)
+                .map_err(|e| format!("parse {}: {e}", default_path.display()))?;
+            cli.apply_file_config(fc)?;
+            cli.config_source = format!("{} (auto)", default_path.display());
         }
 
         let mut i = 1;
@@ -206,6 +249,7 @@ impl Cli {
                 "--config" => {
                     i += 1; // already loaded in pre-scan
                 }
+                "--no-config" => {} // already handled in pre-scan
                 "--live" => cli.tui_live = true,
                 "--preset" => {
                     i += 1;
@@ -454,14 +498,14 @@ async fn main() {
                 std::process::exit(1);
             }
             println!(
-                "Created {} — run `tinyxyz-run paper --config {}` to test!",
-                target.display(),
+                "Created {} — auto-loaded by `tinyxyz-run` when present (CLI flags override; pass `--no-config` to ignore).",
                 target.display()
             );
         }
         Command::Doctor => {
             let env_cfg = EnvConfig::load();
             println!("=== tinyxyz-run doctor ===");
+            println!("  config         : {}", cli.config_source);
             println!(
                 "  .env file      : {}",
                 if env_cfg.loaded_dotenv() {
@@ -670,9 +714,10 @@ async fn main() {
             if cli.cmd != Command::Tui {
                 println!(
                     "=== tinyxyz-run {} ===\n\
-                     \x20 preset={} assets={} band={}c-{}c stop={}c stake=${}\n\
+                     \x20 config={} preset={} assets={} band={}c-{}c stop={}c stake=${}\n\
                      \x20 max_daily_loss=-${:.2} max_open={} heartbeat={}",
                     if is_live { "LIVE" } else { "PAPER" },
+                    cli.config_source,
                     strategy.name(),
                     asset_list.join(","),
                     ppm_to_cents(cli.min_price_ppm),
@@ -726,6 +771,11 @@ async fn main() {
 
             let engine = Engine::new(cfg, client, feeds, strategy, venue);
             if cli.cmd == Command::Tui {
+                let tui_meta = tui::TuiSessionMeta {
+                    config_source: cli.config_source.clone(),
+                    stake_usd: micro_to_dollars(u128::from(cli.stake_micro)),
+                    max_daily_loss_usd: cli.max_daily_loss_usd,
+                };
                 let handle = engine.control_handle();
                 let (done_tx, done_rx) = tokio::sync::watch::channel(false);
                 let engine_task = tokio::spawn(async move {
@@ -733,7 +783,7 @@ async fn main() {
                     let _ = done_tx.send(true);
                     res
                 });
-                if let Err(e) = tui::run_tui(handle.clone(), done_rx).await {
+                if let Err(e) = tui::run_tui(handle.clone(), done_rx, tui_meta).await {
                     let _ = handle.shutdown().await;
                     eprintln!("tui error: {e}");
                 }
@@ -778,6 +828,10 @@ async fn main() {
 mod tests {
     use super::*;
 
+    fn to_args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_string()).collect()
+    }
+
     #[test]
     fn starter_toml_parses_cleanly() {
         let fc: FileConfig = toml::from_str(STARTER_TOML).expect("valid starter toml");
@@ -787,5 +841,45 @@ mod tests {
             Some(&["btc".into(), "eth".into()][..])
         );
         assert_eq!(fc.max_open, Some(2));
+    }
+
+    #[test]
+    fn auto_loads_default_toml_and_cli_flags_override() {
+        let tmp = env::temp_dir().join(format!("tinyxyz_auto_{}.toml", std::process::id()));
+        fs::write(&tmp, "max_daily_loss_usd = 100.0\nstake_usd = \"3.50\"\n").unwrap();
+
+        let cli = Cli::parse_from(&to_args(&["tui"]), Some(&tmp)).expect("auto load");
+        assert_eq!(cli.max_daily_loss_usd, 100.0);
+        assert_eq!(cli.stake_micro, 3_500_000);
+        assert!(cli.config_source.ends_with("(auto)"));
+
+        let overridden = Cli::parse_from(
+            &to_args(&["tui", "--max-daily-loss-usd", "25.0"]),
+            Some(&tmp),
+        )
+        .expect("cli override");
+        assert_eq!(overridden.max_daily_loss_usd, 25.0);
+        assert_eq!(overridden.stake_micro, 3_500_000);
+
+        let bypassed =
+            Cli::parse_from(&to_args(&["tui", "--no-config"]), Some(&tmp)).expect("no-config");
+        assert_eq!(bypassed.max_daily_loss_usd, 4.0);
+        assert_eq!(bypassed.stake_micro, 2_000_000);
+        assert_eq!(bypassed.config_source, "defaults (--no-config)");
+
+        let conflict = Cli::parse_from(
+            &to_args(&["tui", "--no-config", "--config", tmp.to_str().unwrap()]),
+            Some(&tmp),
+        );
+        assert!(conflict.is_err());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn unknown_toml_field_is_rejected() {
+        let bad = "max_daily_loss = 2.0\n";
+        let res: Result<FileConfig, _> = toml::from_str(bad);
+        assert!(res.is_err(), "unknown config keys must fail loudly");
     }
 }

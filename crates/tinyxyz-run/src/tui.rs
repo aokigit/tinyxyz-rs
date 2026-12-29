@@ -75,10 +75,29 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Session-level config metadata shown in the TUI header so active risk limits are never silent.
+#[derive(Debug, Clone)]
+pub struct TuiSessionMeta {
+    pub config_source: String,
+    pub stake_usd: String,
+    pub max_daily_loss_usd: f64,
+}
+
+impl Default for TuiSessionMeta {
+    fn default() -> Self {
+        Self {
+            config_source: "defaults".to_string(),
+            stake_usd: "2.00".to_string(),
+            max_daily_loss_usd: 4.0,
+        }
+    }
+}
+
 /// Runs the non-blocking async TUI loop until `q` / `Ctrl+C` or the engine task finishes.
 pub async fn run_tui(
     handle: EngineHandle,
     mut engine_done_rx: watch::Receiver<bool>,
+    meta: TuiSessionMeta,
 ) -> Result<(), String> {
     let mut guard = TerminalGuard::enter()?;
     let mut selected_idx: usize = 0;
@@ -93,7 +112,7 @@ pub async fn run_tui(
 
         guard
             .terminal
-            .draw(|f| render_frame(f, &snap, selected_idx))
+            .draw(|f| render_frame(f, &snap, selected_idx, &meta))
             .map_err(|e| format!("tui draw failed: {e}"))?;
 
         if *engine_done_rx.borrow() {
@@ -148,7 +167,12 @@ pub async fn run_tui(
 }
 
 /// Pure, backend-agnostic frame renderer (unit-tested via `ratatui::backend::TestBackend`).
-pub fn render_frame(f: &mut Frame<'_>, status: &EngineStatus, selected_idx: usize) {
+pub fn render_frame(
+    f: &mut Frame<'_>,
+    status: &EngineStatus,
+    selected_idx: usize,
+    meta: &TuiSessionMeta,
+) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -160,7 +184,7 @@ pub fn render_frame(f: &mut Frame<'_>, status: &EngineStatus, selected_idx: usiz
         ])
         .split(f.area());
 
-    render_header(f, chunks[0], status);
+    render_header(f, chunks[0], status, meta);
 
     let mid = Layout::default()
         .direction(Direction::Horizontal)
@@ -183,7 +207,12 @@ pub fn render_frame(f: &mut Frame<'_>, status: &EngineStatus, selected_idx: usiz
     render_footer(f, chunks[4]);
 }
 
-fn render_header(f: &mut Frame<'_>, area: ratatui::layout::Rect, st: &EngineStatus) {
+fn render_header(
+    f: &mut Frame<'_>,
+    area: ratatui::layout::Rect,
+    st: &EngineStatus,
+    meta: &TuiSessionMeta,
+) {
     let mode_upper = st.mode.to_ascii_uppercase();
     let mode_style = if st.mode == "live" {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
@@ -252,7 +281,11 @@ fn render_header(f: &mut Frame<'_>, area: ratatui::layout::Rect, st: &EngineStat
         )),
     ]);
 
-    let p = Paragraph::new(line).block(Block::default().borders(Borders::ALL).title(" Session "));
+    let title = format!(
+        " Session | cfg: {} | stake: ${} | stop: -${:.2} ",
+        meta.config_source, meta.stake_usd, meta.max_daily_loss_usd
+    );
+    let p = Paragraph::new(line).block(Block::default().borders(Borders::ALL).title(title));
     f.render_widget(p, area);
 }
 
@@ -552,12 +585,19 @@ mod tests {
             pnl_history: vec![0.0, 0.70, 0.25, 1.45],
         };
 
+        let meta = TuiSessionMeta {
+            config_source: "tiny.toml (auto)".into(),
+            stake_usd: "1.20".into(),
+            max_daily_loss_usd: 100.0,
+        };
         terminal
-            .draw(|f| render_frame(f, &status, 0))
+            .draw(|f| render_frame(f, &status, 0, &meta))
             .expect("draw ok");
         let buf = terminal.backend().buffer();
         let rendered: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(rendered.contains("tinyxyz-run"));
+        assert!(rendered.contains("tiny.toml (auto)"));
+        assert!(rendered.contains("-$100.00"));
         assert!(rendered.contains("btc-15m-2026-12-28-15-30"));
         assert!(rendered.contains("L2 YES Book"));
     }
