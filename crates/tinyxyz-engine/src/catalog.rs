@@ -36,6 +36,15 @@ impl MarketFilter {
             window_duration_ms: 120_000,
         }
     }
+
+    pub fn crypto_1h(asset: AssetId) -> Self {
+        let slug_prefix = format!("{}-1h-", asset.tag());
+        Self {
+            asset,
+            slug_prefix,
+            window_duration_ms: 3_600_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

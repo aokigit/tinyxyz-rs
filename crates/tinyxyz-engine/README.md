@@ -67,12 +67,12 @@ cargo run -p tinyxyz-engine --example custom_strategy
 
 ## Core Components
 
-- **Built-In Presets:** `Favorite15m` (15-minute trend/favorite entries with active stop-loss) and `Underdog2m` (2-minute late-window mean-reversion entries).
+- **Built-In Presets:** `FavoriteStrategy` (timeframe-agnostic ITM trend/favorite entries with active stop-loss via `FavoriteConfig::preset_15m()`, `preset_2m()`, `preset_1h()`) and `Underdog2m` (2-minute late-window mean-reversion entries).
 - **Configurable Feeds (`FeedConfig`):** Pyth Hermes SSE + Binance WebSocket composite feeds with automatic failover and custom asset/URL registration via `EngineBuilder::with_feed_config`.
 - **Execution Venues (`ExecutionVenue`):** Swap between `PaperVenue` (simulated fills + settlement) and `TinyLiveVenue` (EIP-712 live orders + optional server-side `heartbeat` dead-man's switch).
 - **Risk Guard (`RiskConfig`):** Wallet-wide daily loss halt and concurrent open-position cap shared across all assets.
 - **Control Plane (`EngineHandle`):** Lock-free `Pause`, `Resume`, `TogglePause`, `CancelAll`, and `Shutdown` commands plus wait-free `EngineStatus` snapshots (L2 books, positions, events, PnL history).
-- **Offline Research:** Record live sessions to JSONL (`TickRecorder`), deterministically replay (`run_replay`), grid-sweep parameters (`sweep_favorite_15m`), and compute win rate, profit factor, expectancy, and max drawdown from journals.
+- **Offline Research:** Record live sessions to JSONL (`TickRecorder`), deterministically replay (`run_replay`), grid-sweep parameters (`sweep_favorite`), and compute win rate, profit factor, expectancy, and max drawdown from journals.
 
 ## Benchmarks & API Docs
 

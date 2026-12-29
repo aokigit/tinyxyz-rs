@@ -81,7 +81,7 @@ fn bench_eip712_signing(c: &mut Criterion) {
 }
 
 fn bench_strategy_plus_risk(c: &mut Criterion) {
-    let mut strat = Favorite15m::new(Favorite15mConfig::default());
+    let mut strat = FavoriteStrategy::new(FavoriteConfig::default());
     let risk = PortfolioRiskGuard::new(RiskConfig::default());
     let window = MarketWindow {
         market_id: "0x1dc12646cf5dd73c1647baa714b5f21a393a14e43d41536c7089c66e8ed39065".into(),

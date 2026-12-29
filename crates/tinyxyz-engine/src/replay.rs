@@ -8,7 +8,7 @@ use tinyxyz::fees::FeeTerms;
 
 use crate::journal::{JournalRecord, JournalSummary, summarize_records};
 use crate::paper::PaperVenue;
-use crate::presets::{Favorite15m, Favorite15mConfig};
+use crate::presets::{FavoriteConfig, FavoriteStrategy};
 use crate::recorder::RecordedTick;
 use crate::risk::{PortfolioRiskGuard, RiskConfig, RiskDecision};
 use crate::strategy::{MarketView, Strategy};
@@ -161,10 +161,10 @@ pub async fn run_replay(
     }
 }
 
-/// Sweeps `(max_price_cents, stop_bid_cents)` combinations for [`Favorite15m`] over recorded ticks.
-pub async fn sweep_favorite_15m(
+/// Sweeps `(max_price_cents, stop_bid_cents)` combinations for [`FavoriteStrategy`] over recorded ticks.
+pub async fn sweep_favorite(
     ticks: &[RecordedTick],
-    base_cfg: Favorite15mConfig,
+    base_cfg: FavoriteConfig,
     max_prices_cents: &[u32],
     stop_bids_cents: &[u32],
     risk_cfg: RiskConfig,
@@ -176,7 +176,7 @@ pub async fn sweep_favorite_15m(
             let mut cfg = base_cfg.clone();
             cfg.max_price_ppm = max_c * 10_000;
             cfg.stop_bid_ppm = stop_c * 10_000;
-            let mut strat = Favorite15m::new(cfg);
+            let mut strat = FavoriteStrategy::new(cfg);
             let label = format!(
                 "band={}c-{}c stop={}c",
                 base_cfg.min_price_ppm / 10_000,
@@ -194,6 +194,27 @@ pub async fn sweep_favorite_15m(
             .total_cmp(&a.summary.realized_pnl_usd)
     });
     reports
+}
+
+/// Backwards-compatible alias for [`sweep_favorite`].
+#[deprecated(since = "0.3.1", note = "use sweep_favorite instead")]
+pub async fn sweep_favorite_15m(
+    ticks: &[RecordedTick],
+    base_cfg: FavoriteConfig,
+    max_prices_cents: &[u32],
+    stop_bids_cents: &[u32],
+    risk_cfg: RiskConfig,
+    initial_cash_usd: f64,
+) -> Vec<ReplayReport> {
+    sweep_favorite(
+        ticks,
+        base_cfg,
+        max_prices_cents,
+        stop_bids_cents,
+        risk_cfg,
+        initial_cash_usd,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -255,8 +276,8 @@ mod tests {
             ),
         ];
 
-        let mut s1 = Favorite15m::new(Favorite15mConfig::default());
-        let mut s2 = Favorite15m::new(Favorite15mConfig::default());
+        let mut s1 = FavoriteStrategy::new(FavoriteConfig::default());
+        let mut s2 = FavoriteStrategy::new(FavoriteConfig::default());
         let r1 = run_replay("run1".into(), &ticks, &mut s1, RiskConfig::default(), 20.0).await;
         let r2 = run_replay("run2".into(), &ticks, &mut s2, RiskConfig::default(), 20.0).await;
 
@@ -270,9 +291,9 @@ mod tests {
             r2.summary.realized_pnl_usd.to_bits()
         );
 
-        let sweep = sweep_favorite_15m(
+        let sweep = sweep_favorite(
             &ticks,
-            Favorite15mConfig::default(),
+            FavoriteConfig::default(),
             &[65, 70],
             &[40, 42],
             RiskConfig::default(),

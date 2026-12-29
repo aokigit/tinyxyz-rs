@@ -37,18 +37,22 @@ Launch with `tinyxyz-run tui` (paper) or `tinyxyz-run tui --live`:
 
 ## Configuration (`tiny.toml`)
 
-`tinyxyz-run` automatically loads `./tiny.toml` when present (pass `--config <path>` for another file, or `--no-config` to ignore it). CLI flags always override TOML values.
+`tinyxyz-run` automatically loads `./tiny.toml` when present (pass `--config <path>` for another file, or `--no-config` to ignore it). CLI flags always override TOML values, and unknown TOML keys fail fast so typos are never silently ignored.
 
 Run `tinyxyz-run init` to generate the default starter config:
 
 ```toml
-preset = "favorite-15m"   # "favorite-15m" or "underdog-2m"
+preset = "favorite-15m"   # "favorite", "favorite-15m", "favorite-2m", or "underdog-2m"
+# timeframe = "15m"       # optional override: "2m", "15m", or "1h" (auto-scales tau bounds)
 assets = ["btc", "eth"]
 
 stake_usd = "2.00"
 min_price_cents = "58.0"
 max_price_cents = "70.0"
 stop_bid_cents = "42.0"
+# min_tau_secs = 90.0     # optional entry window floor (seconds remaining)
+# max_tau_secs = 420.0    # optional entry window ceiling (seconds remaining)
+# min_abs_d2 = 0.45       # optional minimum |d2| ITM threshold
 edge_gate = false
 
 max_daily_loss_usd = 4.00
@@ -62,11 +66,11 @@ record = "logs/ticks.jsonl"
 ## Offline Research Workflow
 
 ```bash
-# 1. Record live ticks during a paper or TUI session (configured via `record` in tiny.toml)
-tinyxyz-run paper --config tiny.toml
+# 1. Record live ticks during a paper or TUI session (auto-loads ./tiny.toml)
+tinyxyz-run paper
 
 # 2. Replay recorded ticks deterministically
-tinyxyz-run replay --input logs/ticks.jsonl --config tiny.toml
+tinyxyz-run replay --input logs/ticks.jsonl
 
 # 3. Sweep price-band and stop-loss combinations
 tinyxyz-run sweep --input logs/ticks.jsonl --max-grid 66,70,74,80 --stop-grid 38,42,46

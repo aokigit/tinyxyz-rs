@@ -2,6 +2,13 @@
 
 All notable changes to `tinyxyz-rs` will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Generic `FavoriteStrategy` & `FavoriteConfig` (`tinyxyz-engine`):** Renamed `Favorite15m`/`Favorite15mConfig` into timeframe-agnostic `FavoriteStrategy`/`FavoriteConfig` with `preset_15m()`, `preset_2m()`, `preset_1h()`, per-preset `min_sigma_per_sqrt_sec`, `MarketFilter::crypto_1h`, `EngineBuilder::timeframe_1h()`, and `sweep_favorite` (keeping `#[deprecated]` aliases for `Favorite15m`, `Favorite15mConfig`, and `sweep_favorite_15m` for zero breaking changes).
+- **`--preset favorite-2m` & Declarative TOML Timeframe/Tau Overrides (`tinyxyz-run`):** Added `favorite-2m` preset, `"favorite"` generic preset alias, and `timeframe` (`2m`/`15m`/`1h`), `min_tau_secs`, `max_tau_secs`, and `min_abs_d2` config/CLI options with strict validation.
+- **Auto-Loaded `tiny.toml` & TUI Risk Header (`tinyxyz-run`):** Automatically discovers `./tiny.toml` when present (with `--no-config` opt-out and `#[serde(deny_unknown_fields)]` strict schema) and surfaces active config source, stake, and daily drawdown stop in the TUI header and CLI banners.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

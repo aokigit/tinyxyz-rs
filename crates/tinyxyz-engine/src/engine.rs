@@ -777,6 +777,7 @@ enum BuilderVenueMode {
 enum BuilderTimeframe {
     M15,
     M2,
+    H1,
 }
 
 /// Fluent builder for launching any [`Strategy`] with zero boilerplate.
@@ -826,6 +827,11 @@ impl EngineBuilder {
 
     pub fn timeframe_2m(mut self) -> Self {
         self.timeframe = BuilderTimeframe::M2;
+        self
+    }
+
+    pub fn timeframe_1h(mut self) -> Self {
+        self.timeframe = BuilderTimeframe::H1;
         self
     }
 
@@ -903,6 +909,7 @@ impl EngineBuilder {
                 .map(|a| match self.timeframe {
                     BuilderTimeframe::M15 => MarketFilter::crypto_15m(a),
                     BuilderTimeframe::M2 => MarketFilter::crypto_2m(a),
+                    BuilderTimeframe::H1 => MarketFilter::crypto_1h(a),
                 })
                 .collect()
         });

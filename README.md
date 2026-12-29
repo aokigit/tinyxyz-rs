@@ -70,7 +70,7 @@ let status = client.status().await?;
 ```rust
 use tinyxyz_engine::prelude::*;
 
-EngineBuilder::new(Favorite15m::default())
+EngineBuilder::new(FavoriteStrategy::default())
     .assets([AssetId::Btc, AssetId::Eth])
     .timeframe_15m()
     .paper(20.0) // switch to `.live()` for real execution

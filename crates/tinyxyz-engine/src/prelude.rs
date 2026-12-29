@@ -11,9 +11,13 @@ pub use crate::feeds::{CompositeSpotFeed, FeedConfig, MarketSignalFeed, StaticSi
 pub use crate::journal::{JournalRecord, JournalSummary, JournalWriter, summarize_jsonl_file};
 pub use crate::live::TinyLiveVenue;
 pub use crate::paper::PaperVenue;
-pub use crate::presets::{Favorite15m, Favorite15mConfig, Underdog2m, Underdog2mConfig};
+#[allow(deprecated)]
+pub use crate::presets::{
+    Favorite15m, Favorite15mConfig, FavoriteConfig, FavoriteStrategy, Underdog2m, Underdog2mConfig,
+};
 pub use crate::recorder::{RecordedTick, TickRecorder, load_recorded_ticks};
-pub use crate::replay::{ReplayReport, run_replay, sweep_favorite_15m};
+#[allow(deprecated)]
+pub use crate::replay::{ReplayReport, run_replay, sweep_favorite, sweep_favorite_15m};
 pub use crate::risk::{PortfolioRiskGuard, RiskConfig, RiskDecision};
 pub use crate::strategy::{MarketView, Strategy};
 pub use crate::types::{
